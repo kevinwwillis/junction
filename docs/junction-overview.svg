@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 512" width="1120" height="512" role="img" aria-label="Technical architecture diagram showing how Junction routes MCP messages and wakes idle agents across Antigravity, Claude Code, and OpenCode">
+  <!-- Clean white canvas -->
+  <rect width="1120" height="512" rx="12" fill="#ffffff"/>
+  <rect x="1" y="1" width="1118" height="510" rx="11" fill="none" stroke="#cbd5e1" stroke-width="1.5"/>
+
+  <!-- Technical header -->
+  <text x="36" y="42" fill="#0f172a" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700">How Junction routes messages &amp; wakes idle agents</text>
+  <text x="36" y="64" fill="#64748b" font-family="DejaVu Sans, Arial, sans-serif" font-size="13">Single loopback daemon (127.0.0.1:43871) with stdio MCP on the call side and per-client wake adapters on the receive side</text>
+
+  <!-- ================= LEFT COLUMN: SENDER AGENT ================= -->
+  <text x="36" y="104" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="700">1. AGENT CALLS MCP TOOL</text>
+
+  <rect x="36" y="118" width="256" height="148" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
+  <rect x="36" y="118" width="6" height="148" rx="3" fill="#2563eb"/>
+  <text x="56" y="145" fill="#0f172a" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="700">Antigravity Session</text>
+  <text x="56" y="165" fill="#2563eb" font-family="DejaVu Sans Mono, monospace" font-size="12">handle: backend-manager</text>
+
+  <rect x="56" y="179" width="220" height="72" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="66" y="198" fill="#475569" font-family="DejaVu Sans Mono, monospace" font-size="11">send_message(</text>
+  <text x="76" y="215" fill="#0f172a" font-family="DejaVu Sans Mono, monospace" font-size="11">recipients: [&quot;frontend-mgr&quot;],</text>
+  <text x="76" y="232" fill="#0f172a" font-family="DejaVu Sans Mono, monospace" font-size="11">text: &quot;API v2 schema ready&quot;,</text>
+  <text x="66" y="246" fill="#475569" font-family="DejaVu Sans Mono, monospace" font-size="11">)</text>
+
+  <!-- Down arrow from Agent to junction-mcp -->
+  <rect x="163" y="268" width="2.5" height="34" fill="#475569"/>
+  <polygon points="164.25,310 158,300 170.5,300" fill="#475569"/>
+  <text x="178" y="291" fill="#64748b" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5">stdio + verified _meta</text>
+
+  <!-- junction-mcp box -->
+  <rect x="36" y="312" width="256" height="84" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="54" y="339" fill="#0f172a" font-family="DejaVu Sans Mono, monospace" font-size="13.5" font-weight="700">junction-mcp.mjs</text>
+  <text x="54" y="359" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="12">Resolves verified caller ID</text>
+  <text x="54" y="378" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="12">Calls POST /api/rpc (Bearer)</text>
+
+  <!-- ================= ARROW: MCP -> HUB ================= -->
+  <rect x="294" y="352.5" width="74" height="2.5" fill="#2563eb"/>
+  <polygon points="376,353.75 366,347.5 366,360" fill="#2563eb"/>
+  <text x="332" y="343" text-anchor="middle" fill="#2563eb" font-family="DejaVu Sans Mono, monospace" font-size="11">HTTP</text>
+
+  <!-- ================= CENTER COLUMN: JUNCTION SERVER ================= -->
+  <text x="378" y="104" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="700">2. JUNCTION DAEMON (LOOPBACK)</text>
+
+  <rect x="378" y="118" width="320" height="316" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <rect x="378" y="118" width="320" height="44" rx="10" fill="#1e293b"/>
+  <rect x="378" y="150" width="320" height="12" fill="#1e293b"/>
+  <text x="396" y="145" fill="#ffffff" font-family="DejaVu Sans Mono, monospace" font-size="13.5" font-weight="700">junction.service</text>
+  <text x="680" y="145" text-anchor="end" fill="#cbd5e1" font-family="DejaVu Sans Mono, monospace" font-size="12">127.0.0.1:43871</text>
+
+  <!-- Sub-box A: SQLite (aligned two-column table layout) -->
+  <rect x="396" y="178" width="284" height="106" rx="7" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="412" y="201" fill="#0f172a" font-family="DejaVu Sans, Arial, sans-serif" font-size="13.5" font-weight="700">SQLite Store (WAL)</text>
+
+  <text x="412" y="224" fill="#0f172a" font-family="DejaVu Sans Mono, monospace" font-size="11.5" font-weight="700">sessions</text>
+  <text x="496" y="224" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5">handle, platform, status</text>
+
+  <text x="412" y="244" fill="#0f172a" font-family="DejaVu Sans Mono, monospace" font-size="11.5" font-weight="700">messages</text>
+  <text x="496" y="244" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5">body (&lt;= 64 KB), space</text>
+
+  <text x="412" y="264" fill="#0f172a" font-family="DejaVu Sans Mono, monospace" font-size="11.5" font-weight="700">deliveries</text>
+  <text x="496" y="264" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5">queued → delivered → ack</text>
+
+  <!-- Sub-box B: Dispatcher -->
+  <rect x="396" y="300" width="284" height="116" rx="7" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="412" y="323" fill="#0f172a" font-family="DejaVu Sans, Arial, sans-serif" font-size="13.5" font-weight="700">Dispatcher &amp; Lease Queue</text>
+  <text x="412" y="344" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="12">• &lt; 1,500 chars: wake with full text inline</text>
+  <text x="412" y="364" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="12">• &gt;= 1,500 chars: doorbell + read_messages</text>
+  <text x="412" y="384" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="12">• Passive liveness: 7d dormant, delete cleanup</text>
+  <text x="412" y="404" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="12">• Handle takeover transfers unread queue</text>
+
+  <!-- ================= RIGHT COLUMN: NATIVE WAKE ADAPTERS ================= -->
+  <text x="786" y="104" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="11.5" font-weight="700">3. NATIVE IDLE-WAKE DELIVERY</text>
+
+  <!-- Branch trunk -->
+  <rect x="700" y="274.75" width="40" height="2.5" fill="#475569"/>
+  <rect x="738.75" y="164" width="2.5" height="226" fill="#475569"/>
+
+  <!-- Branch 1: Antigravity -->
+  <rect x="740" y="162.75" width="38" height="2.5" fill="#2563eb"/>
+  <polygon points="786,164 776,158 776,170" fill="#2563eb"/>
+  <rect x="786" y="118" width="298" height="92" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
+  <rect x="786" y="118" width="6" height="92" rx="3" fill="#2563eb"/>
+  <text x="806" y="144" fill="#0f172a" font-family="DejaVu Sans, Arial, sans-serif" font-size="14.5" font-weight="700">Google Antigravity</text>
+  <text x="806" y="165" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="12">Global sidecar claims queued deliveries</text>
+  <text x="806" y="186" fill="#1d4ed8" font-family="DejaVu Sans Mono, monospace" font-size="11.5">agentapi send-message &lt;root_chat_id&gt;</text>
+
+  <!-- Branch 2: Claude Code (active example highlighted subtly) -->
+  <rect x="740" y="274.75" width="38" height="2.5" fill="#d97706"/>
+  <polygon points="786,276 776,270 776,282" fill="#d97706"/>
+  <rect x="786" y="230" width="298" height="92" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5"/>
+  <rect x="786" y="230" width="6" height="92" rx="3" fill="#d97706"/>
+  <text x="806" y="256" fill="#0f172a" font-family="DejaVu Sans, Arial, sans-serif" font-size="14.5" font-weight="700">Claude Code  (wakes frontend-mgr)</text>
+  <text x="806" y="277" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="12">MCP child writes to ancestor Unix socket</text>
+  <text x="806" y="298" fill="#b45309" font-family="DejaVu Sans Mono, monospace" font-size="11.5">&lt;pid&gt;.sock  +  transcript receipt check</text>
+
+  <!-- Branch 3: OpenCode -->
+  <rect x="740" y="386.75" width="38" height="2.5" fill="#059669"/>
+  <polygon points="786,388 776,382 776,394" fill="#059669"/>
+  <rect x="786" y="342" width="298" height="92" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
+  <rect x="786" y="342" width="6" height="92" rx="3" fill="#059669"/>
+  <text x="806" y="368" fill="#0f172a" font-family="DejaVu Sans, Arial, sans-serif" font-size="14.5" font-weight="700">OpenCode 2</text>
+  <text x="806" y="389" fill="#475569" font-family="DejaVu Sans, Arial, sans-serif" font-size="12">Server pushes synthetic wake directly</text>
+  <text x="806" y="410" fill="#047857" font-family="DejaVu Sans Mono, monospace" font-size="11.5">POST /api/session/{id}/synthetic</text>
+
+  <!-- ================= BOTTOM BAR: STEP 4 ================= -->
+  <rect x="36" y="454" width="1048" height="36" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="54" y="477" fill="#0f172a" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="700">4. Ack &amp; reply:</text>
+  <text x="160" y="477" fill="#334155" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5">Woken agent calls ack_message(id) and send_message(replyTo=id) — Junction wakes the original sender the same way.</text>
+</svg>

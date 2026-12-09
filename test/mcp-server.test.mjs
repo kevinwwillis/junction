@@ -1,0 +1,252 @@
+import { describe, it, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { JunctionStore } from '../src/store.mjs';
+import { createJunctionHttpServer } from '../src/http.mjs';
+import { ClaudeBindingStore } from '../src/claude-bindings.mjs';
+import {
+  JUNCTION_V2_INSTRUCTIONS,
+  JUNCTION_V2_TOOLS,
+  createJunctionMcpServer,
+  resolveCallerIdentity,
+} from '../src/mcp-server.mjs';
+
+const cleanups = [];
+afterEach(async () => {
+  while (cleanups.length) {
+    await cleanups.pop()();
+  }
+});
+
+describe('MCP server identity resolution and live MCP transport', () => {
+  it('exposes the exact 9 vendor-neutral Junction v2 tools, server instructions, and collapses Antigravity subagents onto root_conversation_id', () => {
+    assert.deepEqual(
+      JUNCTION_V2_TOOLS.map((t) => t.name),
+      ['register', 'unregister', 'list_agents', 'send_message', 'read_messages', 'ack_message', 'read_receipt', 'manage_space', 'feedback']
+    );
+    assert.ok(JUNCTION_V2_INSTRUCTIONS.includes('cannot message an unregistered session'));
+    assert.ok(JUNCTION_V2_INSTRUCTIONS.includes('feedback'));
+    assert.ok(JUNCTION_V2_INSTRUCTIONS.includes('architecture docs'));
+
+    const rootId = '11111111-1111-1111-1111-111111111111';
+    const subId = '22222222-2222-2222-2222-222222222222';
+    const caller = resolveCallerIdentity({
+      'antigravity.google/conversation_id': subId,
+      'antigravity.google/root_conversation_id': rootId,
+      'antigravity.google/artifacts_dir': `/home/alice/.gemini/antigravity/brain/${subId}`,
+    });
+    assert.equal(caller.vendor, 'antigravity');
+    assert.equal(caller.nativeId, rootId);
+    assert.equal(caller.meta.recordsDir, `/home/alice/.gemini/antigravity/brain/${rootId}`);
+    assert.equal(caller.meta.appDataDir, '/home/alice/.gemini/antigravity');
+    assert.equal(caller.meta.collapsedSubagent, true);
+  });
+
+  it('drives createJunctionMcpServer over InMemoryTransport end-to-end and rejects forged args.meta', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'junction-v2-mcp-live-'));
+    const store = new JunctionStore(join(dir, 'junction.db'));
+    const bindings = new ClaudeBindingStore(join(dir, 'claude.db'));
+    const token = 'rpc-secret-token-1234567890';
+    const httpServer = createJunctionHttpServer(store, { token });
+    await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${httpServer.address().port}`;
+
+    const mcpServer = createJunctionMcpServer({ junctionUrl: url, token, claudeBindings: bindings });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '1.0.0' });
+    await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    cleanups.push(async () => {
+      await client.close();
+      await mcpServer.close();
+      httpServer.closeIdleConnections?.();
+      await new Promise((resolve) => httpServer.close(resolve));
+      bindings.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const listRes = await client.listTools();
+    assert.equal(listRes.tools.length, 9);
+    assert.equal(client.getInstructions(), JUNCTION_V2_INSTRUCTIONS);
+
+    const agyMeta = {
+      'antigravity.google/conversation_id': '11111111-1111-1111-1111-111111111111',
+      'antigravity.google/root_conversation_id': '11111111-1111-1111-1111-111111111111',
+      'antigravity.google/artifacts_dir': '/home/alice/.gemini/antigravity/brain/11111111-1111-1111-1111-111111111111',
+    };
+    const ocMeta = { 'ai.opencode/sessionID': 'ses_io_1' };
+
+    // Forged args.meta is rejected by MCP -> HTTP -> store
+    const forged = await client.callTool({
+      name: 'register',
+      arguments: { handle: 'junction-manager', meta: { appDataDir: '/evil' } },
+      _meta: agyMeta,
+    });
+    assert.equal(forged.isError, true);
+
+    // Valid register + send + read + ack + receipt + unregister over real MCP transport
+    const regA = await client.callTool({
+      name: 'register',
+      arguments: { handle: 'junction-manager', displayName: 'Junction Manager', description: 'Manages Junction messaging. Contact me for routing help.', ownedRepos: ['~/projects/junction'], tags: ['junction', 'mcp'] },
+      _meta: agyMeta,
+    });
+    assert.equal(regA.isError, undefined);
+    const regB = await client.callTool({
+      name: 'register',
+      arguments: { handle: 'io-manager', displayName: 'IO Manager', description: 'Manages IO Production. Contact me for IO issues.' },
+      _meta: ocMeta,
+    });
+    assert.equal(regB.isError, undefined);
+
+    const sentRaw = await client.callTool({
+      name: 'send_message',
+      arguments: { recipients: ['io-manager'], text: 'Ready for review' },
+      _meta: agyMeta,
+    });
+    const sent = JSON.parse(sentRaw.content[0].text);
+    assert.ok(sent.messageId);
+
+    const readRaw = await client.callTool({ name: 'read_messages', arguments: {}, _meta: ocMeta });
+    const inbox = JSON.parse(readRaw.content[0].text);
+    assert.equal(inbox.messages.length, 1);
+    assert.equal(inbox.messages[0].text, 'Ready for review');
+
+    await client.callTool({ name: 'ack_message', arguments: { messageId: sent.messageId }, _meta: ocMeta });
+    const recRaw = await client.callTool({ name: 'read_receipt', arguments: { messageId: sent.messageId }, _meta: agyMeta });
+    assert.equal(JSON.parse(recRaw.content[0].text).deliveries[0].state, 'acknowledged');
+
+    // Unregistered caller can submit feedback via MCP -> stored durably & wakes junction-manager!
+    const unregMeta = { 'ai.opencode/sessionID': 'ses_unregistered_feedback' };
+    const fbRaw = await client.callTool({
+      name: 'feedback',
+      arguments: {
+        kind: 'feature',
+        tool: 'list_agents',
+        summary: 'Add space filter hint',
+        details: 'Would help if list_agents reminded callers about query search.',
+      },
+      _meta: unregMeta,
+    });
+    assert.equal(fbRaw.isError, undefined);
+    const fb = JSON.parse(fbRaw.content[0].text);
+    assert.equal(fb.notifiedManager, true);
+    assert.equal(fb.status, 'open');
+
+    // junction-manager received the wake message with feedback details, and reporter can inspect read_receipt
+    const mgrInboxRaw = await client.callTool({ name: 'read_messages', arguments: {}, _meta: agyMeta });
+    const mgrInbox = JSON.parse(mgrInboxRaw.content[0].text);
+    assert.equal(mgrInbox.messages.length, 1);
+    assert.ok(mgrInbox.messages[0].text.includes(fb.feedbackId));
+    assert.ok(mgrInbox.messages[0].text.includes('Add space filter hint'));
+    assert.equal(mgrInbox.messages[0].senderSessionKey, 'opencode:ses_unregistered_feedback');
+
+    const fbRecRaw = await client.callTool({ name: 'read_receipt', arguments: { messageId: fb.messageId }, _meta: unregMeta });
+    assert.equal(fbRecRaw.isError, undefined);
+    assert.equal(JSON.parse(fbRecRaw.content[0].text).deliveries[0].recipient, 'junction-manager');
+
+    // Registered reporter feedback allows junction-manager to reply directly via replyTo
+    const regFbRaw = await client.callTool({
+      name: 'feedback',
+      arguments: { kind: 'friction', summary: 'Need reply', details: 'Testing replyTo from manager.' },
+      _meta: ocMeta,
+    });
+    const regFb = JSON.parse(regFbRaw.content[0].text);
+    const mgrReplyRaw = await client.callTool({
+      name: 'send_message',
+      arguments: { replyTo: regFb.messageId, text: 'Thanks, tracking this!' },
+      _meta: agyMeta,
+    });
+    assert.equal(mgrReplyRaw.isError, undefined);
+    assert.equal(JSON.parse(mgrReplyRaw.content[0].text).deliveries[0].recipient, 'io-manager');
+
+    // Deregistered caller is attributed with senderKey + deregistered/formerly (never spoofed as active handle)
+    await client.callTool({ name: 'unregister', arguments: {}, _meta: ocMeta });
+    const deregFbRaw = await client.callTool({
+      name: 'feedback',
+      arguments: { kind: 'bug', summary: 'After unregister', details: 'Reporting after stepping down.' },
+      _meta: ocMeta,
+    });
+    const deregFb = JSON.parse(deregFbRaw.content[0].text);
+    const deregList = await (await fetch(`${url}/api/feedback`, { headers: { authorization: `Bearer ${token}` } })).json();
+    const deregEntry = deregList.feedback.find((f) => f.feedbackId === deregFb.feedbackId);
+    assert.equal(deregEntry.senderHandle, null);
+    const mgrAfterDereg = JSON.parse((await client.callTool({ name: 'read_messages', arguments: {}, _meta: agyMeta })).content[0].text);
+    const deregMsg = mgrAfterDereg.messages.find((m) => m.messageId === deregFb.messageId);
+    assert.ok(deregMsg.text.includes('deregistered, formerly io-manager'));
+
+    // junction-manager submitting feedback does NOT self-wake
+    const selfFbRaw = await client.callTool({
+      name: 'feedback',
+      arguments: { kind: 'bug', summary: 'Self note', details: 'Testing self-feedback path.' },
+      _meta: agyMeta,
+    });
+    assert.equal(JSON.parse(selfFbRaw.content[0].text).notifiedManager, false);
+
+    // Offline junction-manager does not get a doomed wake delivery
+    store.applyLivenessReport([{ sessionKey: 'antigravity:11111111-1111-1111-1111-111111111111', outcome: 'offline' }]);
+    const offlineMgrFb = JSON.parse((await client.callTool({
+      name: 'feedback',
+      arguments: { kind: 'suggestion', summary: 'While offline', details: 'Stored without doomed wake.' },
+      _meta: unregMeta,
+    })).content[0].text);
+    assert.equal(offlineMgrFb.notifiedManager, false);
+    assert.equal(offlineMgrFb.messageId, null);
+
+    // Validation & HTTP edge cases: invalid kind, blank details, >8 KiB details, malformed limit, unknown ID 404, health version/openFeedback
+    assert.equal((await client.callTool({ name: 'feedback', arguments: { kind: 'bogus', summary: 'x', details: 'y' }, _meta: unregMeta })).isError, true);
+    assert.equal((await client.callTool({ name: 'feedback', arguments: { summary: 'x', details: '   ' }, _meta: unregMeta })).isError, true);
+    assert.equal((await client.callTool({ name: 'feedback', arguments: { summary: 'x', details: '😀'.repeat(3000) }, _meta: unregMeta })).isError, true);
+
+    assert.equal((await fetch(`${url}/api/feedback?limit=10abc`, { headers: { authorization: `Bearer ${token}` } })).status, 400);
+    assert.equal((await fetch(`${url}/api/feedback?limit=5.5`, { headers: { authorization: `Bearer ${token}` } })).status, 400);
+    assert.equal((await fetch(`${url}/api/feedback?limit=`, { headers: { authorization: `Bearer ${token}` } })).status, 400);
+
+    const notFoundUpd = await fetch(`${url}/api/feedback/status`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ id: 'nonexistent-fb-id', status: 'resolved' }),
+    });
+    assert.equal(notFoundUpd.status, 404);
+
+    // HTTP GET /api/feedback and POST /api/feedback/status work cleanly + health reflects openFeedback and version 2.2.0
+    const listFbRes = await fetch(`${url}/api/feedback?status=open`, { headers: { authorization: `Bearer ${token}` } });
+    assert.equal(listFbRes.status, 200);
+    assert.equal((await listFbRes.json()).feedback.length, 5);
+
+    const updFbRes = await fetch(`${url}/api/feedback/status`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ id: fb.feedbackId, status: 'resolved' }),
+    });
+    assert.equal(updFbRes.status, 200);
+    assert.equal((await updFbRes.json()).status, 'resolved');
+
+    const healthBody = await (await fetch(`${url}/health`, { headers: { authorization: `Bearer ${token}` } })).json();
+    assert.equal(healthBody.version, '2.2.0');
+    assert.equal(healthBody.openFeedback, 4);
+
+    // Missing metadata fails closed
+    const unverified = await client.callTool({ name: 'list_agents', arguments: {} });
+    assert.equal(unverified.isError, true);
+  });
+
+  it('keeps executable bits and node shebang on every bin and scripts entrypoint', () => {
+    const v2Root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+    for (const sub of ['bin', 'scripts']) {
+      const dir = join(v2Root, sub);
+      for (const file of readdirSync(dir).filter((f) => f.endsWith('.mjs'))) {
+        const full = join(dir, file);
+        const mode = statSync(full).mode;
+        assert.notEqual(mode & 0o111, 0, `${sub}/${file} must have executable bit set`);
+        const firstLine = readFileSync(full, 'utf8').split('\n', 1)[0];
+        assert.equal(firstLine, '#!/usr/bin/env node', `${sub}/${file} must start with #!/usr/bin/env node`);
+      }
+    }
+  });
+});

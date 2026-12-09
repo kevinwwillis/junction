@@ -1,0 +1,1696 @@
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { resolve } from 'node:path';
+import {
+  JunctionError,
+  requireInt,
+  requireOptionalBoolean,
+  requirePlainObject,
+  requireSlug,
+  requireString,
+  requireThat,
+  requireUtf8String,
+} from './errors.mjs';
+import { formatWakePayload } from './payload.mjs';
+
+export const DEFAULT_SPACE = 'general';
+export const MANAGER_HANDLE = 'junction-manager';
+export const VENDORS = new Set(['antigravity', 'claude-code', 'opencode']);
+export const SESSION_STATUSES = new Set(['active', 'dormant', 'offline', 'deregistered']);
+export const FEEDBACK_KINDS = new Set(['bug', 'feature', 'friction', 'suggestion']);
+export const FEEDBACK_STATUSES = new Set(['open', 'triaged', 'resolved', 'wontfix']);
+export const VALID_ROUTE_KINDS = new Set([
+  'pull-antigravity',
+  'push-io-or-opencode',
+  'push-io-claude',
+  'push-io-or-claude-socket',
+  'pull-claude-socket',
+]);
+export const MAX_MESSAGE_BYTES = 65536;
+export const MAX_FEEDBACK_DETAILS_BYTES = 8192;
+export const DEFAULT_LEASE_MS = 60_000;
+export const MAX_PULL_DELIVERY_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours
+export const DEFAULT_DORMANT_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 1 week (7 days)
+
+const STATUS_SORT_RANK = {
+  active: 0,
+  dormant: 1,
+  offline: 2,
+  deregistered: 3,
+};
+
+const ALLOWED_LIVENESS_META_KEYS = new Set(['confirmedStandaloneOpencode', 'ioGateway']);
+
+export function sessionKeyOf(vendor, nativeId) {
+  requireThat(VENDORS.has(vendor), `Unsupported vendor: ${vendor}`);
+  const id = requireString(nativeId, 'nativeId', { min: 1, max: 200 });
+  return `${vendor}:${id}`;
+}
+
+export function initialRouteKind(vendor, meta = {}) {
+  if (vendor === 'antigravity') return 'pull-antigravity';
+  if (vendor === 'opencode') return 'push-io-or-opencode';
+  if (vendor === 'claude-code') {
+    if (meta.ioGateway === true) return 'push-io-claude';
+    if (meta.ioGateway === false) return 'pull-claude-socket';
+    return 'push-io-or-claude-socket';
+  }
+  throw new JunctionError('INVALID_ARGUMENT', `Unsupported vendor: ${vendor}`);
+}
+
+export function detectPlatform(vendor, meta = {}) {
+  if (vendor === 'antigravity') {
+    const appDir = typeof meta.appDataDir === 'string' ? meta.appDataDir : '';
+    return appDir.includes('antigravity-cli') ? 'Antigravity CLI' : 'Antigravity Desktop';
+  }
+  if (vendor === 'claude-code') {
+    if (meta.ioGateway === true) return 'IO (Claude)';
+    if (meta.claudeDesktop === true) return 'Claude Desktop';
+    if (meta.claudeDesktop === false) return 'Claude CLI';
+    return 'Claude Code';
+  }
+  if (vendor === 'opencode') {
+    if (meta.confirmedStandaloneOpencode === true) return 'Standalone OpenCode';
+    if (meta.ioGateway === true) return 'IO (OpenCode)';
+    return 'OpenCode';
+  }
+  return vendor;
+}
+
+export function formatAgo(iso, nowMs = Date.now()) {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 'unknown';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 48) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  return `${diffDays}d ago`;
+}
+
+function isPathInside(childPath, parentDir) {
+  if (!childPath || !parentDir) return false;
+  const absChild = resolve(childPath);
+  const absParent = resolve(parentDir);
+  return absChild === absParent || absChild.startsWith(`${absParent}/`);
+}
+
+function parseJsonArray(raw) {
+  try {
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseJsonObject(raw) {
+  try {
+    const parsed = JSON.parse(raw || '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function normalizeTags(rawTags) {
+  requireThat(Array.isArray(rawTags) && rawTags.length <= 20, 'tags must be an array of at most 20 strings');
+  const out = [];
+  const seen = new Set();
+  for (const tag of rawTags) {
+    const cleaned = requireString(tag, 'tag', { min: 1, max: 40 }).toLowerCase();
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+function normalizeOwnedRepos(rawRepos, rawWorkspace) {
+  const combined = [];
+  if (rawRepos !== undefined) {
+    requireThat(Array.isArray(rawRepos) && rawRepos.length <= 20, 'ownedRepos must be an array of at most 20 repo/folder paths');
+    for (const r of rawRepos) {
+      combined.push(requireString(r, 'ownedRepo', { min: 1, max: 300 }));
+    }
+  }
+  if (rawWorkspace !== undefined) {
+    combined.push(requireString(rawWorkspace, 'workspace', { min: 1, max: 300 }));
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of combined) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  requireThat(out.length <= 20, 'ownedRepos must contain at most 20 paths');
+  return out;
+}
+
+function mergePlatform(vendor, nextMeta, existingPlatform = '') {
+  const detected = detectPlatform(vendor, nextMeta);
+  if (vendor === 'opencode' && detected === 'OpenCode' && (existingPlatform === 'Standalone OpenCode' || existingPlatform === 'IO (OpenCode)')) {
+    return existingPlatform;
+  }
+  if (vendor === 'claude-code' && detected === 'Claude Code' && existingPlatform && existingPlatform !== 'Claude Code') {
+    return existingPlatform;
+  }
+  return detected;
+}
+
+export class JunctionStore {
+  constructor(dbPath, {
+    maxPullDeliveryAgeMs = MAX_PULL_DELIVERY_AGE_MS,
+    dormantAgeMs = DEFAULT_DORMANT_AGE_MS,
+  } = {}) {
+    this.db = new DatabaseSync(dbPath);
+    this.maxPullDeliveryAgeMs = maxPullDeliveryAgeMs;
+    this.dormantAgeMs = dormantAgeMs;
+    this.events = new EventEmitter();
+    this.events.setMaxListeners(200);
+    this.#initSchema();
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  #initSchema() {
+    // busy_timeout MUST precede journal_mode = WAL so concurrent openers wait instead of failing with SQLITE_BUSY.
+    this.db.exec(`
+      PRAGMA busy_timeout = 5000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+
+      CREATE TABLE IF NOT EXISTS spaces (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        session_key TEXT PRIMARY KEY,
+        vendor TEXT NOT NULL,
+        native_id TEXT NOT NULL,
+        handle TEXT UNIQUE,
+        display_name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        owned_repos_json TEXT NOT NULL DEFAULT '[]',
+        platform TEXT NOT NULL DEFAULT '',
+        session_title TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        last_handle TEXT,
+        meta TEXT NOT NULL DEFAULT '{}',
+        registered_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_vendor ON sessions(vendor);
+
+      CREATE TABLE IF NOT EXISTS space_members (
+        space_id TEXT NOT NULL REFERENCES spaces(id),
+        session_key TEXT NOT NULL REFERENCES sessions(session_key),
+        joined_at TEXT NOT NULL,
+        PRIMARY KEY (space_id, session_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_space_members_session ON space_members(session_key);
+
+      CREATE TABLE IF NOT EXISTS handle_takeovers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        handle TEXT NOT NULL,
+        old_session_key TEXT NOT NULL,
+        new_session_key TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        sender_session_key TEXT NOT NULL,
+        sender_handle TEXT NOT NULL,
+        client_key TEXT NOT NULL,
+        space TEXT NOT NULL REFERENCES spaces(id),
+        reply_to TEXT,
+        broadcast INTEGER NOT NULL DEFAULT 0,
+        text TEXT NOT NULL,
+        recipients_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (sender_session_key, client_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_space ON messages(space, created_at);
+
+      CREATE TABLE IF NOT EXISTS deliveries (
+        id TEXT PRIMARY KEY,
+        message_id TEXT NOT NULL REFERENCES messages(id),
+        recipient_session_key TEXT NOT NULL,
+        recipient_handle TEXT NOT NULL,
+        vendor TEXT NOT NULL,
+        native_id TEXT NOT NULL,
+        route_kind TEXT NOT NULL,
+        state TEXT NOT NULL,
+        attempt INTEGER NOT NULL DEFAULT 0,
+        retry_at INTEGER NOT NULL DEFAULT 0,
+        lease_id TEXT,
+        lease_owner TEXT,
+        lease_expires_at INTEGER,
+        lease_prev_state TEXT,
+        evidence TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        acked_at TEXT,
+        UNIQUE (message_id, recipient_session_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_deliveries_state_route ON deliveries(state, route_kind, retry_at);
+      CREATE INDEX IF NOT EXISTS idx_deliveries_recipient ON deliveries(recipient_session_key, created_at);
+
+      CREATE TABLE IF NOT EXISTS feedback (
+        id TEXT PRIMARY KEY,
+        sender_session_key TEXT NOT NULL,
+        sender_handle TEXT,
+        sender_vendor TEXT NOT NULL,
+        sender_platform TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        tool TEXT,
+        summary TEXT NOT NULL,
+        details TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        message_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_feedback_status_created ON feedback(status, created_at DESC);
+    `);
+
+    const delCols = new Set(this.db.prepare('PRAGMA table_info(deliveries)').all().map((c) => c.name));
+    if (!delCols.has('lease_prev_state')) {
+      this.db.exec('ALTER TABLE deliveries ADD COLUMN lease_prev_state TEXT');
+    }
+
+    const sesCols = new Set(this.db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name));
+    if (!sesCols.has('tags_json')) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!sesCols.has('owned_repos_json')) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN owned_repos_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!sesCols.has('platform')) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN platform TEXT NOT NULL DEFAULT ''");
+    }
+    if (!sesCols.has('session_title')) {
+      this.db.exec('ALTER TABLE sessions ADD COLUMN session_title TEXT');
+    }
+    if (!sesCols.has('status')) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
+    }
+    if (!sesCols.has('last_handle')) {
+      this.db.exec('ALTER TABLE sessions ADD COLUMN last_handle TEXT');
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status)');
+
+    // Backfill platform and last_handle for pre-Phonebook sessions
+    const toBackfill = this.db.prepare(
+      "SELECT session_key, vendor, handle, last_handle, platform, meta FROM sessions WHERE platform = '' OR (handle IS NOT NULL AND last_handle IS NULL)"
+    ).all();
+    for (const row of toBackfill) {
+      const meta = parseJsonObject(row.meta);
+      const nextPlatform = row.platform || detectPlatform(row.vendor, meta);
+      const nextLastHandle = row.last_handle ?? row.handle ?? null;
+      this.db.prepare('UPDATE sessions SET platform = ?, last_handle = ? WHERE session_key = ?')
+        .run(nextPlatform, nextLastHandle, row.session_key);
+    }
+
+    const now = new Date().toISOString();
+    this.db.prepare(
+      'INSERT OR IGNORE INTO spaces(id, name, created_by, created_at) VALUES(?, ?, ?, ?)'
+    ).run(DEFAULT_SPACE, 'General', 'system', now);
+  }
+
+  transaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* preserve original error */ }
+      throw error;
+    }
+  }
+
+  #unreadCount(sessionKey) {
+    return this.db.prepare(
+      "SELECT COUNT(*) AS n FROM deliveries WHERE recipient_session_key = ? AND state != 'acknowledged'"
+    ).get(sessionKey).n;
+  }
+
+  #formatSessionRow(row, { includeMeta = true, nowMs = Date.now() } = {}) {
+    if (!row) return null;
+    const meta = parseJsonObject(row.meta);
+    const spaces = this.db.prepare('SELECT space_id FROM space_members WHERE session_key = ? ORDER BY space_id')
+      .all(row.session_key)
+      .map((r) => r.space_id);
+    const base = {
+      sessionKey: row.session_key,
+      vendor: row.vendor,
+      nativeId: row.native_id,
+      platform: row.platform || detectPlatform(row.vendor, meta),
+      handle: row.handle,
+      lastHandle: row.last_handle ?? null,
+      displayName: row.display_name,
+      sessionTitle: row.session_title ?? null,
+      description: row.description,
+      tags: parseJsonArray(row.tags_json),
+      ownedRepos: parseJsonArray(row.owned_repos_json),
+      status: row.status || 'active',
+      routeKind: initialRouteKind(row.vendor, meta),
+      unreadCount: this.#unreadCount(row.session_key),
+      registeredAt: row.registered_at,
+      lastSeenAt: row.last_seen_at,
+      lastContactAgo: formatAgo(row.last_seen_at, nowMs),
+      spaces,
+    };
+    if (includeMeta) base.meta = meta;
+    return base;
+  }
+
+  #sessionRow(sessionKey, nowMs = Date.now()) {
+    const row = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(sessionKey);
+    return this.#formatSessionRow(row, { includeMeta: true, nowMs });
+  }
+
+  #buildDeregisteredHint(row) {
+    if (!row || row.status !== 'deregistered') return null;
+    const lastHandle = row.last_handle || null;
+    let owner = null;
+    if (lastHandle) {
+      owner = this.db.prepare('SELECT session_key, display_name, platform, vendor, meta FROM sessions WHERE handle = ?').get(lastHandle);
+    }
+    const handleStatus = !lastHandle ? 'none' : (owner ? 'taken' : 'available');
+    let hint;
+    if (!lastHandle) {
+      hint = 'This session is deregistered from Junction. Call register to join the Phonebook again.';
+    } else if (owner) {
+      const ownerPlatform = owner.platform || detectPlatform(owner.vendor, parseJsonObject(owner.meta));
+      hint = `This session is deregistered (previous handle "${lastHandle}" is now owned by ${owner.session_key}, ${owner.display_name || lastHandle} on ${ownerPlatform}). Call register with a new handle, or pass takeover: true only if intentionally replacing them.`;
+    } else {
+      hint = `This session is deregistered (previous handle "${lastHandle}" is currently free). Call register(handle="${lastHandle}", ...) to re-register.`;
+    }
+    return {
+      deregistered: true,
+      lastHandle,
+      handleStatus,
+      currentOwner: owner ? {
+        sessionKey: owner.session_key,
+        displayName: owner.display_name,
+        platform: owner.platform || detectPlatform(owner.vendor, parseJsonObject(owner.meta)),
+      } : null,
+      hint,
+    };
+  }
+
+  getSession(sessionKey) {
+    return this.#sessionRow(sessionKey);
+  }
+
+  getSessionByHandle(handle) {
+    const row = this.db.prepare('SELECT session_key FROM sessions WHERE handle = ?').get(handle);
+    return row ? this.#sessionRow(row.session_key) : null;
+  }
+
+  /**
+   * Refresh last_seen_at and verified caller.meta on authenticated outbound RPC calls.
+   * Never silently revives a deregistered tombstone; revives dormant/offline sessions on live calls.
+   */
+  syncCallerMeta(caller) {
+    if (!caller) return;
+    const sessionKey = sessionKeyOf(caller.vendor, caller.nativeId);
+    const existing = this.db.prepare('SELECT meta, status, platform, vendor FROM sessions WHERE session_key = ?').get(sessionKey);
+    if (!existing) return;
+    const verifiedMeta = caller.meta && typeof caller.meta === 'object' ? caller.meta : {};
+    const hasMeta = Object.keys(verifiedMeta).length > 0;
+    const mergedMeta = hasMeta ? { ...parseJsonObject(existing.meta), ...verifiedMeta } : parseJsonObject(existing.meta);
+    const nextPlatform = mergePlatform(existing.vendor, mergedMeta, existing.platform);
+
+    if (existing.status === 'deregistered') {
+      // Preserve tombstone status and last_seen_at; only keep verified routing metadata current.
+      if (hasMeta || nextPlatform !== existing.platform) {
+        this.db.prepare('UPDATE sessions SET meta = ?, platform = ? WHERE session_key = ?')
+          .run(JSON.stringify(mergedMeta), nextPlatform, sessionKey);
+      }
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const nextStatus = (existing.status === 'dormant' || existing.status === 'offline') ? 'active' : existing.status;
+    this.db.prepare('UPDATE sessions SET meta = ?, platform = ?, status = ?, last_seen_at = ? WHERE session_key = ?')
+      .run(JSON.stringify(mergedMeta), nextPlatform, nextStatus, now, sessionKey);
+  }
+
+  register(caller, args = {}) {
+    // Only verified caller.meta is accepted; untrusted args.meta is rejected.
+    requirePlainObject(args, ['handle', 'displayName', 'description', 'tags', 'ownedRepos', 'workspace', 'spaces', 'takeover']);
+    const vendor = caller.vendor;
+    const nativeId = caller.nativeId;
+    const sessionKey = sessionKeyOf(vendor, nativeId);
+    const handle = requireSlug(args.handle, 'handle');
+    const takeover = requireOptionalBoolean(args.takeover, false, 'takeover');
+
+    const extraSpaces = [];
+    if (args.spaces !== undefined) {
+      requireThat(Array.isArray(args.spaces) && args.spaces.length <= 20, 'spaces must be an array of at most 20 space IDs');
+      for (const s of args.spaces) extraSpaces.push(requireSlug(s, 'space'));
+    }
+    const targetSpaces = [...new Set([DEFAULT_SPACE, ...extraSpaces])];
+    const verifiedMeta = caller.meta && typeof caller.meta === 'object' ? caller.meta : {};
+
+    const parsedTags = args.tags !== undefined ? normalizeTags(args.tags) : null;
+    const parsedRepos = (args.ownedRepos !== undefined || args.workspace !== undefined)
+      ? normalizeOwnedRepos(args.ownedRepos, args.workspace)
+      : null;
+
+    const outcome = this.transaction(() => {
+      const now = new Date().toISOString();
+      const existingSelf = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(sessionKey);
+
+      const displayName = args.displayName !== undefined
+        ? requireString(args.displayName, 'displayName', { min: 1, max: 120 })
+        : (existingSelf?.display_name || handle);
+
+      let description;
+      if (args.description !== undefined) {
+        description = requireString(args.description, 'description', { min: 1, max: 500 });
+      } else if (existingSelf?.description && existingSelf.description.trim().length > 0) {
+        description = existingSelf.description;
+      } else {
+        throw new JunctionError(
+          'INVALID_ARGUMENT',
+          'description is required on initial registration (1-2 sentences stating what you manage and when other agents should contact you)',
+          400
+        );
+      }
+
+      const tags = parsedTags !== null ? parsedTags : parseJsonArray(existingSelf?.tags_json);
+      const ownedRepos = parsedRepos !== null ? parsedRepos : parseJsonArray(existingSelf?.owned_repos_json);
+
+      const existingOwner = this.db.prepare('SELECT * FROM sessions WHERE handle = ?').get(handle);
+      let displaced = null;
+
+      if (existingOwner && existingOwner.session_key !== sessionKey) {
+        const ownerStatus = existingOwner.status || 'active';
+        const ownerIsActive = ownerStatus === 'active';
+        if (ownerIsActive && !takeover) {
+          const ownerMeta = parseJsonObject(existingOwner.meta);
+          const ownerPlatform = existingOwner.platform || detectPlatform(existingOwner.vendor, ownerMeta);
+          const ownerAgo = formatAgo(existingOwner.last_seen_at);
+          const descSnippet = existingOwner.description ? ` — "${existingOwner.description.slice(0, 140)}"` : '';
+          throw new JunctionError(
+            'CONFLICT',
+            `Handle "${handle}" is already owned by active session ${existingOwner.session_key} (${existingOwner.display_name || handle}, ${ownerPlatform}, last active ${ownerAgo}${descSnippet}). Pass takeover: true only if you are intentionally replacing them.`,
+            409
+          );
+        }
+        // Do not bump last_seen_at on the displaced session so stale sessions stay visibly stale.
+        this.db.prepare(
+          'UPDATE sessions SET handle = NULL, last_handle = COALESCE(handle, last_handle) WHERE session_key = ?'
+        ).run(existingOwner.session_key);
+        this.db.prepare(
+          'INSERT INTO handle_takeovers(handle, old_session_key, new_session_key, created_at) VALUES(?, ?, ?, ?)'
+        ).run(handle, existingOwner.session_key, sessionKey, now);
+        displaced = {
+          sessionKey: existingOwner.session_key,
+          vendor: existingOwner.vendor,
+          nativeId: existingOwner.native_id,
+          status: ownerStatus,
+          meta: parseJsonObject(existingOwner.meta),
+        };
+      }
+
+      const nextMeta = existingSelf
+        ? { ...parseJsonObject(existingSelf.meta), ...verifiedMeta }
+        : { ...verifiedMeta };
+      const platform = mergePlatform(vendor, nextMeta, existingSelf?.platform || '');
+      const sessionTitle = typeof verifiedMeta.sessionTitle === 'string' && verifiedMeta.sessionTitle.trim()
+        ? verifiedMeta.sessionTitle.trim().slice(0, 200)
+        : (existingSelf?.session_title ?? null);
+
+      if (existingSelf) {
+        this.db.prepare(`
+          UPDATE sessions
+          SET handle = ?, last_handle = ?, display_name = ?, description = ?,
+              tags_json = ?, owned_repos_json = ?, platform = ?, session_title = ?,
+              status = 'active', meta = ?, last_seen_at = ?
+          WHERE session_key = ?
+        `).run(
+          handle, handle, displayName, description,
+          JSON.stringify(tags), JSON.stringify(ownedRepos), platform, sessionTitle,
+          JSON.stringify(nextMeta), now, sessionKey
+        );
+      } else {
+        this.db.prepare(`
+          INSERT INTO sessions(
+            session_key, vendor, native_id, handle, last_handle, display_name, description,
+            tags_json, owned_repos_json, platform, session_title, status, meta, registered_at, last_seen_at
+          )
+          VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+        `).run(
+          sessionKey, vendor, nativeId, handle, handle, displayName, description,
+          JSON.stringify(tags), JSON.stringify(ownedRepos), platform, sessionTitle,
+          JSON.stringify(nextMeta), now, now
+        );
+      }
+
+      for (const spaceId of targetSpaces) {
+        this.db.prepare(
+          'INSERT OR IGNORE INTO spaces(id, name, created_by, created_at) VALUES(?, ?, ?, ?)'
+        ).run(spaceId, spaceId, sessionKey, now);
+        this.db.prepare(
+          'INSERT OR IGNORE INTO space_members(space_id, session_key, joined_at) VALUES(?, ?, ?)'
+        ).run(spaceId, sessionKey, now);
+      }
+
+      // Transfer unacknowledged deliveries for the taken-over handle atomically with fresh delivery IDs and created_at.
+      const transferredMessageIds = [];
+      let takeoverNoticeId = null;
+
+      if (displaced) {
+        const unreadRows = this.db.prepare(`
+          SELECT d.id, d.message_id, m.space AS message_space
+          FROM deliveries d
+          JOIN messages m ON m.id = d.message_id
+          WHERE d.recipient_session_key = ?
+            AND d.state != 'acknowledged'
+            AND d.recipient_handle = ?
+            AND m.sender_session_key != 'system'
+            AND m.sender_session_key != ?
+          ORDER BY m.created_at ASC, d.id ASC
+        `).all(displaced.sessionKey, handle, sessionKey);
+
+        const newRouteKind = initialRouteKind(vendor, nextMeta);
+        for (const oldDel of unreadRows) {
+          const alreadyRecipient = this.db.prepare(
+            'SELECT 1 FROM deliveries WHERE message_id = ? AND recipient_session_key = ?'
+          ).get(oldDel.message_id, sessionKey);
+          if (alreadyRecipient) continue;
+
+          // Ensure new owner is in the message's space so replyTo always works.
+          this.db.prepare(
+            'INSERT OR IGNORE INTO space_members(space_id, session_key, joined_at) VALUES(?, ?, ?)'
+          ).run(oldDel.message_space, sessionKey, now);
+
+          this.db.prepare('DELETE FROM deliveries WHERE id = ?').run(oldDel.id);
+          const freshDeliveryId = randomUUID();
+          this.db.prepare(`
+            INSERT INTO deliveries(
+              id, message_id, recipient_session_key, recipient_handle, vendor, native_id,
+              route_kind, state, attempt, retry_at, created_at, updated_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, ?)
+          `).run(
+            freshDeliveryId, oldDel.message_id, sessionKey, handle, vendor, nativeId,
+            newRouteKind, now, now
+          );
+          transferredMessageIds.push(oldDel.message_id);
+        }
+
+        // Notify displaced session unless it is already offline or deregistered.
+        if (displaced.status !== 'offline' && displaced.status !== 'deregistered') {
+          const msgId = randomUUID();
+          const delId = randomUUID();
+          const transferSummary = transferredMessageIds.length > 0
+            ? `${transferredMessageIds.length} unacknowledged message(s) addressed to "${handle}" were transferred to the new owner.`
+            : 'No unacknowledged messages needed transfer.';
+          const text = `Your Junction handle "${handle}" was taken over by ${sessionKey} at ${now}. ${transferSummary} Your acknowledged message history remains intact; register a new handle if you need to continue receiving messages.`;
+          this.db.prepare(`
+            INSERT INTO messages(id, sender_session_key, sender_handle, client_key, space, reply_to, broadcast, text, recipients_json, created_at)
+            VALUES(?, 'system', 'system', ?, ?, NULL, 0, ?, ?, ?)
+          `).run(msgId, `takeover:${handle}:${msgId}`, DEFAULT_SPACE, text, JSON.stringify([displaced.sessionKey]), now);
+          this.db.prepare(`
+            INSERT INTO deliveries(
+              id, message_id, recipient_session_key, recipient_handle, vendor, native_id,
+              route_kind, state, attempt, retry_at, created_at, updated_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, ?)
+          `).run(
+            delId, msgId, displaced.sessionKey, handle, displaced.vendor, displaced.nativeId,
+            initialRouteKind(displaced.vendor, displaced.meta), now, now
+          );
+          takeoverNoticeId = msgId;
+        }
+      }
+
+      return {
+        agent: this.#sessionRow(sessionKey),
+        tookOverFrom: displaced ? displaced.sessionKey : null,
+        takeoverNoticeId,
+        transferredUnreadCount: transferredMessageIds.length,
+        transferredMessageIds,
+      };
+    });
+
+    this.events.emit('change');
+    return outcome;
+  }
+
+  unregister(caller, args = {}) {
+    requirePlainObject(args, []);
+    const sessionKey = sessionKeyOf(caller.vendor, caller.nativeId);
+    const result = this.transaction(() => {
+      const existing = this.db.prepare('SELECT handle, last_handle, status FROM sessions WHERE session_key = ?').get(sessionKey);
+      if (!existing) {
+        return {
+          unregistered: false,
+          alreadyUnregistered: true,
+          sessionKey,
+          releasedHandle: null,
+          lastHandle: null,
+        };
+      }
+      const releasedHandle = existing.handle;
+      const lastHandle = existing.handle || existing.last_handle || null;
+      this.db.prepare(`
+        UPDATE sessions
+        SET handle = NULL,
+            last_handle = COALESCE(handle, last_handle),
+            status = 'deregistered'
+        WHERE session_key = ?
+      `).run(sessionKey);
+      this.db.prepare('DELETE FROM space_members WHERE session_key = ?').run(sessionKey);
+      return {
+        unregistered: true,
+        alreadyUnregistered: existing.status === 'deregistered',
+        sessionKey,
+        releasedHandle,
+        lastHandle,
+      };
+    });
+    this.events.emit('change');
+    return result;
+  }
+
+  manageSpace(caller, args = {}) {
+    requirePlainObject(args, ['action', 'space', 'name']);
+    this.syncCallerMeta(caller);
+    const sessionKey = sessionKeyOf(caller.vendor, caller.nativeId);
+    const rawSelf = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(sessionKey);
+    if (rawSelf?.status === 'deregistered') {
+      const hint = this.#buildDeregisteredHint(rawSelf);
+      throw new JunctionError('DEREGISTERED', hint.hint, 403);
+    }
+    const self = this.#formatSessionRow(rawSelf, { includeMeta: true });
+    requireThat(self, 'Call register first before managing spaces', 'UNREGISTERED', 403);
+
+    const action = requireString(args.action, 'action');
+    requireThat(['list', 'create', 'join', 'leave'].includes(action), 'action must be list, create, join, or leave');
+
+    if (action === 'list') {
+      return { spaces: this.listSpaces(), joined: self.spaces };
+    }
+
+    const spaceId = requireSlug(args.space, 'space');
+    const now = new Date().toISOString();
+
+    if (action === 'create') {
+      const name = args.name !== undefined ? requireString(args.name, 'name', { min: 1, max: 120 }) : spaceId;
+      return this.transaction(() => {
+        const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
+        if (!existing) {
+          this.db.prepare('INSERT INTO spaces(id, name, created_by, created_at) VALUES(?, ?, ?, ?)')
+            .run(spaceId, name, sessionKey, now);
+        }
+        this.db.prepare('INSERT OR IGNORE INTO space_members(space_id, session_key, joined_at) VALUES(?, ?, ?)')
+          .run(spaceId, sessionKey, now);
+        return { space: spaceId, name: existing?.name || name, created: !existing, joined: true };
+      });
+    }
+
+    if (action === 'join') {
+      return this.transaction(() => {
+        const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
+        requireThat(existing, `Space "${spaceId}" does not exist. Create it first with action: "create".`, 'NOT_FOUND', 404);
+        this.db.prepare('INSERT OR IGNORE INTO space_members(space_id, session_key, joined_at) VALUES(?, ?, ?)')
+          .run(spaceId, sessionKey, now);
+        return { space: spaceId, name: existing.name, joined: true };
+      });
+    }
+
+    requireThat(spaceId !== DEFAULT_SPACE, `Cannot leave default space "${DEFAULT_SPACE}"`);
+    this.db.prepare('DELETE FROM space_members WHERE space_id = ? AND session_key = ?')
+      .run(spaceId, sessionKey);
+    return { space: spaceId, joined: false };
+  }
+
+  listSpaces() {
+    return this.db.prepare(`
+      SELECT s.id, s.name, s.created_at, COUNT(m.session_key) AS member_count
+      FROM spaces s
+      LEFT JOIN space_members m ON m.space_id = s.id
+      GROUP BY s.id
+      ORDER BY s.id
+    `).all().map((r) => ({
+      id: r.id,
+      name: r.name,
+      memberCount: r.member_count,
+      createdAt: r.created_at,
+    }));
+  }
+
+  listAgents(caller, args = {}) {
+    requirePlainObject(args, ['space', 'query', 'includeInactive', 'includeUnnamed']);
+    if (caller) this.syncCallerMeta(caller);
+    const space = args.space !== undefined ? requireSlug(args.space, 'space') : null;
+    const query = args.query !== undefined ? requireString(args.query, 'query', { min: 1, max: 200 }).toLowerCase() : null;
+    const includeInactive = requireOptionalBoolean(args.includeInactive, false, 'includeInactive');
+    const includeUnnamed = requireOptionalBoolean(args.includeUnnamed, false, 'includeUnnamed');
+
+    let rows;
+    if (space) {
+      requireThat(this.db.prepare('SELECT 1 FROM spaces WHERE id = ?').get(space), `Space "${space}" does not exist`, 'NOT_FOUND', 404);
+      rows = this.db.prepare(`
+        SELECT s.* FROM sessions s
+        JOIN space_members m ON m.session_key = s.session_key
+        WHERE m.space_id = ?
+      `).all(space);
+    } else {
+      rows = this.db.prepare('SELECT * FROM sessions').all();
+    }
+
+    const nowMs = Date.now();
+    const agents = rows
+      .filter((r) => {
+        const status = r.status || 'active';
+        if (includeInactive) return true;
+        if (includeUnnamed) return status === 'active' || status === 'dormant';
+        return r.handle !== null && (status === 'active' || status === 'dormant');
+      })
+      .map((r) => this.#formatSessionRow(r, { includeMeta: false, nowMs }))
+      .filter((a) => {
+        if (!query) return true;
+        const haystack = [
+          a.handle || '',
+          a.lastHandle || '',
+          a.displayName || '',
+          a.sessionTitle || '',
+          a.description || '',
+          a.platform || '',
+          a.vendor || '',
+          ...a.tags,
+          ...a.ownedRepos,
+        ].join(' ').toLowerCase();
+        return haystack.includes(query);
+      })
+      .sort((a, b) => {
+        const rankDiff = (STATUS_SORT_RANK[a.status] ?? 9) - (STATUS_SORT_RANK[b.status] ?? 9);
+        if (rankDiff !== 0) return rankDiff;
+        const aName = a.handle || a.lastHandle || a.sessionKey;
+        const bName = b.handle || b.lastHandle || b.sessionKey;
+        return aName.localeCompare(bName);
+      });
+
+    const selfKey = caller ? sessionKeyOf(caller.vendor, caller.nativeId) : null;
+    const rawSelf = selfKey ? this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(selfKey) : null;
+    const deregisteredHint = this.#buildDeregisteredHint(rawSelf);
+
+    return {
+      you: rawSelf ? this.#formatSessionRow(rawSelf, { includeMeta: true, nowMs }) : null,
+      ...(deregisteredHint ? { deregisteredHint } : {}),
+      space: space || 'all',
+      ...(query ? { query } : {}),
+      spaces: this.listSpaces(),
+      agents,
+      observedAt: new Date(nowMs).toISOString(),
+    };
+  }
+
+  sendMessage(caller, args = {}) {
+    requirePlainObject(args, ['recipients', 'text', 'space', 'replyTo', 'broadcast', 'clientMessageId']);
+    this.syncCallerMeta(caller);
+    const senderKey = sessionKeyOf(caller.vendor, caller.nativeId);
+    const rawSender = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(senderKey);
+    if (rawSender?.status === 'deregistered') {
+      const hint = this.#buildDeregisteredHint(rawSender);
+      throw new JunctionError('DEREGISTERED', hint.hint, 403);
+    }
+    const sender = this.#formatSessionRow(rawSender, { includeMeta: true });
+    requireThat(sender && sender.handle, 'Call register with a handle before sending messages', 'UNREGISTERED', 403);
+
+    const text = requireUtf8String(args.text, 'text', { minBytes: 1, maxBytes: MAX_MESSAGE_BYTES });
+    const clientKey = args.clientMessageId !== undefined
+      ? requireString(args.clientMessageId, 'clientMessageId', { min: 1, max: 200 })
+      : randomUUID();
+    const broadcast = requireOptionalBoolean(args.broadcast, false, 'broadcast');
+
+    const result = this.transaction(() => {
+      let spaceId = args.space !== undefined ? requireSlug(args.space, 'space') : DEFAULT_SPACE;
+      let replyTo = null;
+      let targetSpecs = args.recipients;
+
+      if (broadcast) {
+        requireThat(args.recipients === undefined, 'broadcast cannot be combined with explicit recipients');
+      }
+
+      if (args.replyTo !== undefined) {
+        replyTo = requireString(args.replyTo, 'replyTo', { min: 1, max: 200 });
+        const parent = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(replyTo);
+        requireThat(parent, `Parent message "${replyTo}" not found`, 'NOT_FOUND', 404);
+        const isSenderOrRecipient = parent.sender_session_key === senderKey
+          || !!this.db.prepare('SELECT 1 FROM deliveries WHERE message_id = ? AND recipient_session_key = ?').get(replyTo, senderKey);
+        requireThat(isSenderOrRecipient, 'Cannot reply to a message you were not part of', 'FORBIDDEN', 403);
+        if (args.space !== undefined) {
+          requireThat(spaceId === parent.space, `replyTo belongs to space "${parent.space}", not "${spaceId}"`);
+        }
+        spaceId = parent.space;
+        if (targetSpecs === undefined && !broadcast) {
+          requireThat(parent.sender_session_key !== 'system', 'Cannot reply directly to a system message without explicit recipients');
+          targetSpecs = [parent.sender_session_key];
+        }
+      }
+
+      requireThat(this.db.prepare('SELECT 1 FROM spaces WHERE id = ?').get(spaceId), `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
+      requireThat(
+        this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, senderKey),
+        `You are not a member of space "${spaceId}". Join it with manage_space first.`,
+        'FORBIDDEN',
+        403
+      );
+
+      // Resolve explicit recipients before checking idempotency so changed recipients trigger 409 CONFLICT.
+      let resolvedTargets = null;
+      let recipientKeys = null;
+      if (!broadcast) {
+        requireThat(Array.isArray(targetSpecs) && targetSpecs.length >= 1 && targetSpecs.length <= 64, 'recipients must be an array of 1..64 handles or sessionKeys');
+        const byKey = new Map();
+        for (const spec of targetSpecs) {
+          const s = requireString(spec, 'recipient', { min: 1, max: 200 });
+          const row = this.db.prepare('SELECT * FROM sessions WHERE handle = ? OR session_key = ?').get(s, s);
+          requireThat(row, `Recipient "${s}" is not registered`, 'NOT_FOUND', 404);
+          requireThat(row.status !== 'deregistered', `Recipient "${s}" is deregistered`, 'NOT_FOUND', 404);
+          requireThat(
+            this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, row.session_key),
+            `Recipient "${row.handle || row.session_key}" is not a member of space "${spaceId}"`,
+            'FORBIDDEN',
+            403
+          );
+          byKey.set(row.session_key, row);
+        }
+        resolvedTargets = [...byKey.values()].sort((a, b) => a.session_key.localeCompare(b.session_key));
+        recipientKeys = resolvedTargets.map((r) => r.session_key);
+      }
+
+      const prior = this.db.prepare('SELECT * FROM messages WHERE sender_session_key = ? AND client_key = ?')
+        .get(senderKey, clientKey);
+
+      if (prior) {
+        const recipientsMatch = broadcast || prior.recipients_json === JSON.stringify(recipientKeys);
+        const same = prior.text === text
+          && prior.space === spaceId
+          && (prior.reply_to ?? null) === (replyTo ?? null)
+          && Boolean(prior.broadcast) === broadcast
+          && recipientsMatch;
+        requireThat(same, 'clientMessageId was already used with a different payload', 'CONFLICT', 409);
+        return {
+          ...this.readReceipt(caller, { messageId: prior.id }, { syncMeta: false }),
+          replayed: true,
+        };
+      }
+
+      if (broadcast) {
+        // Space broadcasts target active agents only (never waking dormant or offline agents).
+        const members = this.db.prepare(`
+          SELECT s.* FROM sessions s
+          JOIN space_members m ON m.session_key = s.session_key
+          WHERE m.space_id = ?
+            AND s.handle IS NOT NULL
+            AND s.status = 'active'
+            AND s.session_key != ?
+          ORDER BY s.session_key
+        `).all(spaceId, senderKey);
+        requireThat(members.length > 0, `No other active registered agents in space "${spaceId}" to broadcast to`, 'NOT_FOUND', 404);
+        resolvedTargets = members;
+        recipientKeys = resolvedTargets.map((r) => r.session_key);
+      }
+
+      const messageId = randomUUID();
+      const now = new Date().toISOString();
+
+      this.db.prepare(`
+        INSERT INTO messages(id, sender_session_key, sender_handle, client_key, space, reply_to, broadcast, text, recipients_json, created_at)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        messageId, senderKey, sender.handle, clientKey, spaceId,
+        replyTo, broadcast ? 1 : 0, text, JSON.stringify(recipientKeys), now
+      );
+
+      for (const target of resolvedTargets) {
+        const meta = parseJsonObject(target.meta);
+        const deliveryId = randomUUID();
+        this.db.prepare(`
+          INSERT INTO deliveries(
+            id, message_id, recipient_session_key, recipient_handle, vendor, native_id,
+            route_kind, state, attempt, retry_at, created_at, updated_at
+          ) VALUES(?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, ?)
+        `).run(
+          deliveryId, messageId, target.session_key, target.handle || target.session_key,
+          target.vendor, target.native_id, initialRouteKind(target.vendor, meta), now, now
+        );
+      }
+
+      this.db.prepare('UPDATE sessions SET last_seen_at = ? WHERE session_key = ?').run(now, senderKey);
+
+      return {
+        ...this.readReceipt(caller, { messageId }, { syncMeta: false }),
+        replayed: false,
+      };
+    });
+
+    this.events.emit('change');
+    return result;
+  }
+
+  readMessages(caller, args = {}) {
+    requirePlainObject(args, ['messageId', 'space', 'unreadOnly', 'limit', 'markAck']);
+    this.syncCallerMeta(caller);
+    const sessionKey = sessionKeyOf(caller.vendor, caller.nativeId);
+    const rawSelf = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(sessionKey);
+    requireThat(rawSelf, 'Call register first before reading messages', 'UNREGISTERED', 403);
+    const deregisteredHint = this.#buildDeregisteredHint(rawSelf);
+
+    const limit = requireInt(args.limit, 20, 1, 50, 'limit');
+    const unreadOnly = requireOptionalBoolean(args.unreadOnly, args.messageId === undefined, 'unreadOnly');
+    const markAck = requireOptionalBoolean(args.markAck, false, 'markAck');
+
+    let rows;
+    if (args.messageId !== undefined) {
+      const messageId = requireString(args.messageId, 'messageId');
+      rows = this.db.prepare(`
+        SELECT d.id AS delivery_id, d.state, d.acked_at, d.created_at AS delivered_created_at,
+               m.id AS message_id, m.sender_handle, m.sender_session_key, m.space, m.reply_to, m.broadcast, m.text, m.created_at
+        FROM deliveries d
+        JOIN messages m ON m.id = d.message_id
+        WHERE d.recipient_session_key = ? AND m.id = ?
+      `).all(sessionKey, messageId);
+    } else {
+      const clauses = ['d.recipient_session_key = ?'];
+      const params = [sessionKey];
+      if (args.space !== undefined) {
+        clauses.push('m.space = ?');
+        params.push(requireSlug(args.space, 'space'));
+      }
+      if (unreadOnly) {
+        clauses.push("d.state != 'acknowledged'");
+      }
+      params.push(limit);
+      rows = this.db.prepare(`
+        SELECT d.id AS delivery_id, d.state, d.acked_at, d.created_at AS delivered_created_at,
+               m.id AS message_id, m.sender_handle, m.sender_session_key, m.space, m.reply_to, m.broadcast, m.text, m.created_at
+        FROM deliveries d
+        JOIN messages m ON m.id = d.message_id
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY m.created_at ASC, m.id ASC
+        LIMIT ?
+      `).all(...params);
+    }
+
+    if (markAck && rows.length > 0) {
+      const now = new Date().toISOString();
+      this.transaction(() => {
+        for (const r of rows) {
+          if (r.state !== 'acknowledged') {
+            this.db.prepare(`
+              UPDATE deliveries
+              SET state = 'acknowledged', acked_at = ?, updated_at = ?,
+                  lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL
+              WHERE id = ?
+            `).run(now, now, r.delivery_id);
+            r.state = 'acknowledged';
+            r.acked_at = now;
+          }
+        }
+      });
+      this.events.emit('change');
+    }
+
+    return {
+      ...(deregisteredHint ? { deregisteredHint } : {}),
+      messages: rows.map((r) => ({
+        messageId: r.message_id,
+        deliveryId: r.delivery_id,
+        sender: r.sender_handle,
+        senderSessionKey: r.sender_session_key,
+        space: r.space,
+        replyTo: r.reply_to,
+        broadcast: Boolean(r.broadcast),
+        text: r.text,
+        state: r.state,
+        createdAt: r.created_at,
+        ackedAt: r.acked_at,
+      })),
+    };
+  }
+
+  ackMessage(caller, args = {}) {
+    requirePlainObject(args, ['messageId', 'messageIds']);
+    this.syncCallerMeta(caller);
+    const sessionKey = sessionKeyOf(caller.vendor, caller.nativeId);
+    const rawSelf = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(sessionKey);
+    requireThat(rawSelf, 'Call register first before acknowledging messages', 'UNREGISTERED', 403);
+    const deregisteredHint = this.#buildDeregisteredHint(rawSelf);
+
+    const ids = [];
+    if (args.messageId !== undefined) ids.push(requireString(args.messageId, 'messageId'));
+    if (args.messageIds !== undefined) {
+      requireThat(Array.isArray(args.messageIds) && args.messageIds.length >= 1 && args.messageIds.length <= 50, 'messageIds must be 1..50 strings');
+      for (const id of args.messageIds) ids.push(requireString(id, 'messageId'));
+    }
+    requireThat(ids.length > 0, 'Provide messageId or messageIds');
+
+    const uniqueIds = [...new Set(ids)];
+    const now = new Date().toISOString();
+    const acknowledged = this.transaction(() => {
+      const out = [];
+      for (const messageId of uniqueIds) {
+        const row = this.db.prepare(
+          'SELECT * FROM deliveries WHERE message_id = ? AND recipient_session_key = ?'
+        ).get(messageId, sessionKey);
+        requireThat(row, `No delivery for message "${messageId}" addressed to this session`, 'NOT_FOUND', 404);
+        if (row.state !== 'acknowledged') {
+          this.db.prepare(`
+            UPDATE deliveries
+            SET state = 'acknowledged', acked_at = ?, updated_at = ?,
+                lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL
+            WHERE id = ?
+          `).run(now, now, row.id);
+        }
+        out.push({ messageId, deliveryId: row.id, state: 'acknowledged', ackedAt: row.acked_at || now });
+      }
+      return out;
+    });
+
+    this.events.emit('change');
+    return {
+      ...(deregisteredHint ? { deregisteredHint } : {}),
+      acknowledged,
+    };
+  }
+
+  readReceipt(caller, args = {}, { syncMeta = true } = {}) {
+    requirePlainObject(args, ['messageId']);
+    if (syncMeta) this.syncCallerMeta(caller);
+    const sessionKey = sessionKeyOf(caller.vendor, caller.nativeId);
+    const messageId = requireString(args.messageId, 'messageId');
+    const message = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
+    requireThat(message, `Message "${messageId}" not found`, 'NOT_FOUND', 404);
+    const deliveries = this.db.prepare('SELECT * FROM deliveries WHERE message_id = ? ORDER BY recipient_handle').all(messageId);
+    const allowed = message.sender_session_key === sessionKey
+      || deliveries.some((d) => d.recipient_session_key === sessionKey);
+    requireThat(allowed, 'Only the sender or an addressed recipient may view this receipt', 'FORBIDDEN', 403);
+
+    const rawSelf = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(sessionKey);
+    const deregisteredHint = this.#buildDeregisteredHint(rawSelf);
+
+    return {
+      ...(deregisteredHint ? { deregisteredHint } : {}),
+      messageId: message.id,
+      space: message.space,
+      sender: message.sender_handle,
+      replyTo: message.reply_to,
+      broadcast: Boolean(message.broadcast),
+      createdAt: message.created_at,
+      deliveries: deliveries.map((d) => ({
+        deliveryId: d.id,
+        recipient: d.recipient_handle,
+        recipientSessionKey: d.recipient_session_key,
+        vendor: d.vendor,
+        routeKind: d.route_kind,
+        state: d.state,
+        attempt: d.attempt,
+        evidence: d.evidence ? JSON.parse(d.evidence) : null,
+        error: d.error,
+        ackedAt: d.acked_at,
+        updatedAt: d.updated_at,
+      })),
+    };
+  }
+
+  /**
+   * Submit Junction feedback, bug reports, friction notes, or feature requests.
+   * Works even for unregistered or deregistered callers so agents can report
+   * onboarding or registration issues directly to junction-manager.
+   */
+  submitFeedback(caller, args = {}) {
+    requirePlainObject(args, ['kind', 'summary', 'details', 'tool']);
+    this.syncCallerMeta(caller);
+    const senderKey = sessionKeyOf(caller.vendor, caller.nativeId);
+    const kind = args.kind !== undefined
+      ? requireString(args.kind, 'kind', { min: 1, max: 30 }).toLowerCase()
+      : 'suggestion';
+    requireThat(FEEDBACK_KINDS.has(kind), 'kind must be bug, feature, friction, or suggestion');
+    const summary = requireString(args.summary, 'summary', { min: 1, max: 200 });
+    const details = requireUtf8String(args.details, 'details', { minBytes: 1, maxBytes: MAX_FEEDBACK_DETAILS_BYTES }).trim();
+    requireThat(details.length > 0, 'details must not be blank');
+    const tool = args.tool !== undefined
+      ? requireString(args.tool, 'tool', { min: 1, max: 60 })
+      : null;
+
+    const verifiedMeta = caller.meta && typeof caller.meta === 'object' ? caller.meta : {};
+
+    const result = this.transaction(() => {
+      const now = new Date().toISOString();
+      const feedbackId = randomUUID();
+      const rawSelf = this.db.prepare('SELECT handle, last_handle, status, platform, vendor, meta FROM sessions WHERE session_key = ?').get(senderKey);
+      const senderHandle = rawSelf?.handle || null;
+      const senderPlatform = rawSelf?.platform || detectPlatform(caller.vendor, verifiedMeta);
+
+      let fromLabel;
+      if (senderHandle) {
+        fromLabel = `${senderHandle} (${senderPlatform})`;
+      } else if (rawSelf) {
+        const former = rawSelf.last_handle ? `, formerly ${rawSelf.last_handle}` : '';
+        const stateLabel = rawSelf.status === 'deregistered' ? 'deregistered' : 'displaced';
+        fromLabel = `${senderKey} (${senderPlatform}, ${stateLabel}${former})`;
+      } else {
+        fromLabel = `${senderKey} (${senderPlatform}, unregistered)`;
+      }
+
+      let messageId = null;
+      const manager = this.db.prepare(
+        "SELECT * FROM sessions WHERE handle = ? AND status IN ('active', 'dormant')"
+      ).get(MANAGER_HANDLE);
+
+      if (manager && manager.session_key !== senderKey) {
+        messageId = randomUUID();
+        const delId = randomUUID();
+        const toolLabel = tool ? ` on ${tool}` : '';
+        const text = `FYI: Junction feedback [${feedbackId}] (${kind}${toolLabel}) from ${fromLabel}: ${summary}\n\n${details}`;
+        this.db.prepare(`
+          INSERT INTO messages(id, sender_session_key, sender_handle, client_key, space, reply_to, broadcast, text, recipients_json, created_at)
+          VALUES(?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)
+        `).run(messageId, senderKey, senderHandle || senderKey, `feedback:${feedbackId}`, DEFAULT_SPACE, text, JSON.stringify([manager.session_key]), now);
+        this.db.prepare(`
+          INSERT INTO deliveries(
+            id, message_id, recipient_session_key, recipient_handle, vendor, native_id,
+            route_kind, state, attempt, retry_at, created_at, updated_at
+          ) VALUES(?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, ?)
+        `).run(
+          delId, messageId, manager.session_key, MANAGER_HANDLE, manager.vendor, manager.native_id,
+          initialRouteKind(manager.vendor, parseJsonObject(manager.meta)), now, now
+        );
+      }
+
+      this.db.prepare(`
+        INSERT INTO feedback(
+          id, sender_session_key, sender_handle, sender_vendor, sender_platform,
+          kind, tool, summary, details, status, message_id, created_at, updated_at
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+      `).run(
+        feedbackId, senderKey, senderHandle, caller.vendor, senderPlatform,
+        kind, tool, summary, details, messageId, now, now
+      );
+
+      return {
+        feedbackId,
+        kind,
+        tool,
+        summary,
+        status: 'open',
+        notifiedManager: Boolean(messageId),
+        messageId,
+        createdAt: now,
+      };
+    });
+
+    if (result.notifiedManager) {
+      this.events.emit('change');
+    }
+    return result;
+  }
+
+  listFeedback({ status = null, limit = 50 } = {}) {
+    const maxItems = requireInt(limit, 50, 1, 200, 'limit');
+    let rows;
+    if (status !== null && status !== undefined) {
+      const s = requireString(status, 'status', { min: 1, max: 30 }).toLowerCase();
+      requireThat(FEEDBACK_STATUSES.has(s), 'status must be open, triaged, resolved, or wontfix');
+      rows = this.db.prepare(
+        'SELECT * FROM feedback WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ?'
+      ).all(s, maxItems);
+    } else {
+      rows = this.db.prepare(
+        'SELECT * FROM feedback ORDER BY created_at DESC, id DESC LIMIT ?'
+      ).all(maxItems);
+    }
+    return {
+      feedback: rows.map((r) => ({
+        feedbackId: r.id,
+        senderSessionKey: r.sender_session_key,
+        senderHandle: r.sender_handle,
+        senderVendor: r.sender_vendor,
+        senderPlatform: r.sender_platform,
+        kind: r.kind,
+        tool: r.tool,
+        summary: r.summary,
+        details: r.details,
+        status: r.status,
+        messageId: r.message_id,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      })),
+    };
+  }
+
+  updateFeedbackStatus({ id, status } = {}) {
+    const feedbackId = requireString(id, 'id', { min: 1, max: 200 });
+    const nextStatus = requireString(status, 'status', { min: 1, max: 30 }).toLowerCase();
+    requireThat(FEEDBACK_STATUSES.has(nextStatus), 'status must be open, triaged, resolved, or wontfix');
+    const now = new Date().toISOString();
+    const res = this.db.prepare('UPDATE feedback SET status = ?, updated_at = ? WHERE id = ?')
+      .run(nextStatus, now, feedbackId);
+    requireThat(res.changes > 0, `Feedback "${feedbackId}" not found`, 'NOT_FOUND', 404);
+    return { feedbackId, status: nextStatus, updatedAt: now };
+  }
+
+  // --- Tier 1 passive liveness & 7-day dormant sweep (never auto-deregisters on time) ---
+
+  listSessionsForLiveness({ vendor = null, appDataDir = null } = {}) {
+    if (vendor !== null) {
+      requireThat(VENDORS.has(vendor), `Unsupported vendor: ${vendor}`);
+    }
+    const appDirFilter = appDataDir !== null && appDataDir !== undefined
+      ? requireString(appDataDir, 'appDataDir', { min: 1, max: 500 })
+      : null;
+
+    const rows = vendor
+      ? this.db.prepare("SELECT * FROM sessions WHERE vendor = ? AND status != 'deregistered' ORDER BY session_key").all(vendor)
+      : this.db.prepare("SELECT * FROM sessions WHERE status != 'deregistered' ORDER BY session_key").all();
+
+    return rows
+      .map((r) => {
+        const meta = parseJsonObject(r.meta);
+        return {
+          sessionKey: r.session_key,
+          vendor: r.vendor,
+          nativeId: r.native_id,
+          handle: r.handle,
+          platform: r.platform || detectPlatform(r.vendor, meta),
+          sessionTitle: r.session_title ?? null,
+          status: r.status || 'active',
+          lastSeenAt: r.last_seen_at,
+          meta,
+        };
+      })
+      .filter((s) => {
+        if (!appDirFilter) return true;
+        if (s.meta.appDataDir) return resolve(s.meta.appDataDir) === resolve(appDirFilter);
+        return Boolean(s.meta.recordsDir && isPathInside(s.meta.recordsDir, appDirFilter));
+      });
+  }
+
+  applyLivenessReport(reports, { nowMs = Date.now() } = {}) {
+    requireThat(Array.isArray(reports) && reports.length <= 200, 'reports must be an array of at most 200 items');
+    const nowIso = new Date(nowMs).toISOString();
+    const summary = { checked: 0, deregistered: 0, markedOffline: 0, revived: 0, updated: 0 };
+
+    this.transaction(() => {
+      for (const item of reports) {
+        requirePlainObject(item, ['sessionKey', 'outcome', 'activityAt', 'sessionTitle', 'platform', 'metaPatch']);
+        const sessionKey = requireString(item.sessionKey, 'sessionKey', { min: 1, max: 250 });
+        const outcome = requireString(item.outcome, 'outcome', { min: 1, max: 30 });
+        requireThat(['alive', 'archived', 'not_found', 'offline'].includes(outcome), `Invalid liveness outcome: ${outcome}`);
+
+        const row = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(sessionKey);
+        if (!row) continue;
+        summary.checked += 1;
+
+        if (row.status === 'deregistered') {
+          continue; // Never resurrect tombstones via passive checks.
+        }
+
+        if (outcome === 'not_found' || outcome === 'archived') {
+          this.db.prepare(`
+            UPDATE sessions
+            SET handle = NULL,
+                last_handle = COALESCE(handle, last_handle),
+                status = 'deregistered'
+            WHERE session_key = ?
+          `).run(sessionKey);
+          this.db.prepare('DELETE FROM space_members WHERE session_key = ?').run(sessionKey);
+          summary.deregistered += 1;
+          continue;
+        }
+
+        if (outcome === 'offline') {
+          if (row.status !== 'offline') {
+            this.db.prepare("UPDATE sessions SET status = 'offline' WHERE session_key = ?").run(sessionKey);
+            summary.markedOffline += 1;
+          }
+          continue;
+        }
+
+        // outcome === 'alive'
+        let nextLastSeen = row.last_seen_at;
+        let nextStatus = row.status || 'active';
+        let changed = false;
+
+        if (item.activityAt !== undefined && item.activityAt !== null) {
+          const parsedMs = Date.parse(requireString(item.activityAt, 'activityAt', { min: 1, max: 80 }));
+          if (Number.isFinite(parsedMs)) {
+            const clampedMs = Math.min(parsedMs, nowMs);
+            const prevMs = Date.parse(row.last_seen_at) || 0;
+            if (clampedMs > prevMs) {
+              nextLastSeen = new Date(clampedMs).toISOString();
+              changed = true;
+              if (nextStatus === 'dormant' || nextStatus === 'offline') {
+                nextStatus = 'active';
+                summary.revived += 1;
+              }
+            }
+          }
+        }
+
+        let nextTitle = row.session_title;
+        if (typeof item.sessionTitle === 'string') {
+          const trimmed = item.sessionTitle.trim().slice(0, 200);
+          if (trimmed && trimmed !== nextTitle) {
+            nextTitle = trimmed;
+            changed = true;
+          }
+        }
+
+        const currentMeta = parseJsonObject(row.meta);
+        let nextMeta = currentMeta;
+        if (item.metaPatch !== undefined && item.metaPatch !== null) {
+          requireThat(typeof item.metaPatch === 'object' && !Array.isArray(item.metaPatch), 'metaPatch must be an object');
+          for (const [k, v] of Object.entries(item.metaPatch)) {
+            requireThat(ALLOWED_LIVENESS_META_KEYS.has(k), `Disallowed metaPatch key: ${k}`);
+            if (nextMeta[k] !== v) {
+              nextMeta = { ...nextMeta, [k]: v };
+              changed = true;
+            }
+          }
+        }
+
+        let nextPlatform = row.platform || detectPlatform(row.vendor, nextMeta);
+        if (typeof item.platform === 'string' && item.platform.trim()) {
+          const p = item.platform.trim().slice(0, 60);
+          if (p !== nextPlatform) {
+            nextPlatform = p;
+            changed = true;
+          }
+        } else {
+          const derived = mergePlatform(row.vendor, nextMeta, nextPlatform);
+          if (derived !== nextPlatform) {
+            nextPlatform = derived;
+            changed = true;
+          }
+        }
+
+        if (changed) {
+          this.db.prepare(`
+            UPDATE sessions
+            SET last_seen_at = ?, status = ?, session_title = ?, platform = ?, meta = ?
+            WHERE session_key = ?
+          `).run(nextLastSeen, nextStatus, nextTitle, nextPlatform, JSON.stringify(nextMeta), sessionKey);
+          summary.updated += 1;
+        }
+      }
+    });
+
+    if (summary.deregistered > 0 || summary.markedOffline > 0 || summary.revived > 0 || summary.updated > 0) {
+      this.events.emit('change');
+    }
+    return { ...summary, reportedAt: nowIso };
+  }
+
+  /**
+   * Label silent sessions `dormant` after dormantAgeMs (default 7 days).
+   * Never auto-deregisters on a timer.
+   */
+  sweepDormant({ dormantAfterMs = this.dormantAgeMs, nowMs = Date.now() } = {}) {
+    const cutoffIso = new Date(nowMs - dormantAfterMs).toISOString();
+    const res = this.db.prepare(`
+      UPDATE sessions
+      SET status = 'dormant'
+      WHERE status = 'active'
+        AND handle IS NOT NULL
+        AND last_seen_at <= ?
+    `).run(cutoffIso);
+    if (res.changes > 0) {
+      this.events.emit('change');
+    }
+    return { markedDormant: res.changes, cutoffIso };
+  }
+
+  updateSessionRouteMeta(sessionKey, { platform = null, metaPatch = null } = {}) {
+    const row = this.db.prepare('SELECT vendor, platform, meta FROM sessions WHERE session_key = ?').get(sessionKey);
+    if (!row) return false;
+    let nextMeta = parseJsonObject(row.meta);
+    let changed = false;
+    if (metaPatch && typeof metaPatch === 'object') {
+      for (const [k, v] of Object.entries(metaPatch)) {
+        if (ALLOWED_LIVENESS_META_KEYS.has(k) && nextMeta[k] !== v) {
+          nextMeta = { ...nextMeta, [k]: v };
+          changed = true;
+        }
+      }
+    }
+    const nextPlatform = platform || mergePlatform(row.vendor, nextMeta, row.platform);
+    if (nextPlatform !== row.platform) changed = true;
+    if (!changed) return false;
+    this.db.prepare('UPDATE sessions SET platform = ?, meta = ? WHERE session_key = ?')
+      .run(nextPlatform, JSON.stringify(nextMeta), sessionKey);
+    return true;
+  }
+
+  // --- Server-push & pull-worker delivery lease API ---
+
+  #formatEnvelope(row, meta) {
+    const wakeText = formatWakePayload({
+      messageId: row.message_id,
+      deliveryId: row.id,
+      senderHandle: row.sender_handle,
+      space: row.space,
+      text: row.text,
+      replyTo: row.reply_to,
+    });
+    return {
+      deliveryId: row.id,
+      messageId: row.message_id,
+      senderHandle: row.sender_handle,
+      senderSessionKey: row.sender_session_key,
+      recipientHandle: row.recipient_handle,
+      recipientSessionKey: row.recipient_session_key,
+      vendor: row.vendor,
+      nativeId: row.native_id,
+      routeKind: row.route_kind,
+      space: row.space,
+      replyTo: row.reply_to,
+      attempt: row.attempt,
+      state: row.state,
+      leaseId: row.lease_id,
+      createdAt: row.created_at,
+      meta,
+      wakeText,
+    };
+  }
+
+  reclaimExpiredLeases(nowMs = Date.now()) {
+    const nowIso = new Date(nowMs).toISOString();
+    const res = this.db.prepare(`
+      UPDATE deliveries
+      SET state = COALESCE(lease_prev_state, 'queued'),
+          lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL,
+          updated_at = ?
+      WHERE state = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+    `).run(nowIso, nowMs);
+    this.expireStaleDeliveries(nowMs);
+    return res.changes;
+  }
+
+  expireStaleDeliveries(nowMs = Date.now()) {
+    const cutoffIso = new Date(nowMs - this.maxPullDeliveryAgeMs).toISOString();
+    const nowIso = new Date(nowMs).toISOString();
+    return this.db.prepare(`
+      UPDATE deliveries
+      SET state = 'failed',
+          error = COALESCE(error, 'Delivery expired after 6 hours without native confirmation'),
+          lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL,
+          updated_at = ?
+      WHERE state IN ('queued', 'sent')
+        AND route_kind IN ('pull-antigravity', 'pull-claude-socket')
+        AND created_at <= ?
+    `).run(nowIso, cutoffIso).changes;
+  }
+
+  claimDeliveries({
+    routeKinds,
+    owner,
+    nativeIds = null,
+    appDataDir = null,
+    limit = 1,
+    leaseMs = DEFAULT_LEASE_MS,
+    includeSent = false,
+  }) {
+    requireThat(Array.isArray(routeKinds) && routeKinds.length > 0, 'routeKinds must be non-empty');
+    for (const rk of routeKinds) {
+      requireThat(VALID_ROUTE_KINDS.has(rk), `Invalid routeKind: ${rk}`);
+    }
+    const ownerName = requireString(owner, 'owner');
+    const maxItems = requireInt(limit, 1, 1, 50, 'limit');
+    const ttl = requireInt(leaseMs, DEFAULT_LEASE_MS, 1000, 300_000, 'leaseMs');
+    const includeSentBool = requireOptionalBoolean(includeSent, false, 'includeSent');
+
+    return this.transaction(() => {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      this.reclaimExpiredLeases(nowMs);
+
+      const states = includeSentBool ? ['queued', 'sent'] : ['queued'];
+      const clauses = [
+        `d.state IN (${states.map(() => '?').join(',')})`,
+        `d.route_kind IN (${routeKinds.map(() => '?').join(',')})`,
+        'd.retry_at <= ?',
+      ];
+      const params = [...states, ...routeKinds, nowMs];
+
+      if (Array.isArray(nativeIds)) {
+        if (nativeIds.length === 0) return [];
+        clauses.push(`d.native_id IN (${nativeIds.map(() => '?').join(',')})`);
+        params.push(...nativeIds);
+      }
+
+      const appDataDirFilter = appDataDir !== null && appDataDir !== undefined
+        ? requireString(appDataDir, 'appDataDir', { min: 1, max: 500 })
+        : null;
+
+      // Fetch a generous pool so server-side appDataDir filtering does not get starved by >10 agy CLI rows.
+      const scanLimit = appDataDirFilter ? Math.min(200, Math.max(100, maxItems * 10)) : maxItems;
+      params.push(scanLimit);
+      const candidates = this.db.prepare(`
+        SELECT d.*, m.sender_handle, m.sender_session_key, m.space, m.reply_to, m.text,
+               COALESCE(s.meta, '{}') AS session_meta
+        FROM deliveries d
+        JOIN messages m ON m.id = d.message_id
+        LEFT JOIN sessions s ON s.session_key = d.recipient_session_key
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY d.created_at ASC, d.id ASC
+        LIMIT ?
+      `).all(...params);
+
+      const leased = [];
+      for (const row of candidates) {
+        if (leased.length >= maxItems) break;
+        const meta = parseJsonObject(row.session_meta);
+        if (appDataDirFilter) {
+          const matchesAppDir = meta.appDataDir
+            ? resolve(meta.appDataDir) === resolve(appDataDirFilter)
+            : Boolean(meta.recordsDir && isPathInside(meta.recordsDir, appDataDirFilter));
+          if (!matchesAppDir) continue;
+        }
+        const leaseId = randomUUID();
+        const expiresAt = nowMs + ttl;
+        const prevState = row.state;
+        this.db.prepare(`
+          UPDATE deliveries
+          SET state = 'leased', lease_id = ?, lease_owner = ?, lease_expires_at = ?, lease_prev_state = ?, updated_at = ?
+          WHERE id = ? AND state = ?
+        `).run(leaseId, ownerName, expiresAt, prevState, nowIso, row.id, prevState);
+        leased.push({
+          ...this.#formatEnvelope({ ...row, lease_id: leaseId, state: prevState }, meta),
+          previousState: prevState,
+        });
+      }
+      return leased;
+    });
+  }
+
+  completeLease(deliveryId, leaseId, {
+    outcome,
+    evidence = null,
+    error = null,
+    retryAfterMs = 0,
+    nextRouteKind = null,
+    incrementAttempt = false,
+  }) {
+    requireThat(
+      ['sent', 'delivered', 'queued', 'failed'].includes(outcome),
+      `Invalid lease outcome: ${outcome}`
+    );
+    const boundedRetryMs = requireInt(retryAfterMs, 0, 0, 86_400_000, 'retryAfterMs');
+    const incAttempt = requireOptionalBoolean(incrementAttempt, false, 'incrementAttempt');
+    if (nextRouteKind !== null && nextRouteKind !== undefined) {
+      requireThat(VALID_ROUTE_KINDS.has(nextRouteKind), `Invalid nextRouteKind: ${nextRouteKind}`);
+    }
+    let boundedError = null;
+    if (error !== null && error !== undefined) {
+      requireThat(typeof error === 'string', 'error must be a string or null');
+      boundedError = error.slice(0, 1000);
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const updated = this.transaction(() => {
+      const row = this.db.prepare('SELECT * FROM deliveries WHERE id = ?').get(deliveryId);
+      requireThat(row, `Delivery "${deliveryId}" not found`, 'NOT_FOUND', 404);
+      if (row.state === 'acknowledged') {
+        return { deliveryId, state: 'acknowledged', alreadyAcknowledged: true };
+      }
+      requireThat(
+        row.state === 'leased' && row.lease_id === leaseId,
+        'Lease mismatch or expired',
+        'CONFLICT',
+        409
+      );
+
+      const nextRoute = nextRouteKind || row.route_kind;
+      const nextAttempt = incAttempt ? row.attempt + 1 : row.attempt;
+      const nextRetryAt = (outcome === 'queued' || outcome === 'sent') && boundedRetryMs > 0
+        ? nowMs + boundedRetryMs
+        : 0;
+      const mergedEvidence = evidence ? JSON.stringify(evidence) : row.evidence;
+
+      this.db.prepare(`
+        UPDATE deliveries
+        SET state = ?, route_kind = ?, attempt = ?, retry_at = ?,
+            lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL,
+            evidence = ?, error = ?, updated_at = ?
+        WHERE id = ?
+      `).run(outcome, nextRoute, nextAttempt, nextRetryAt, mergedEvidence, boundedError, nowIso, deliveryId);
+
+      return { deliveryId, state: outcome, routeKind: nextRoute, attempt: nextAttempt };
+    });
+
+    this.events.emit('change');
+    return updated;
+  }
+
+  health() {
+    this.reclaimExpiredLeases();
+    const deliveryCounts = Object.fromEntries(
+      this.db.prepare('SELECT state, COUNT(*) AS n FROM deliveries GROUP BY state ORDER BY state')
+        .all().map((r) => [r.state, r.n])
+    );
+    const agentsByStatus = Object.fromEntries(
+      this.db.prepare('SELECT status, COUNT(*) AS n FROM sessions GROUP BY status ORDER BY status')
+        .all().map((r) => [r.status, r.n])
+    );
+    const agentCount = this.db.prepare('SELECT COUNT(*) AS n FROM sessions WHERE handle IS NOT NULL').get().n;
+    const spaceCount = this.db.prepare('SELECT COUNT(*) AS n FROM spaces').get().n;
+    const messageCount = this.db.prepare('SELECT COUNT(*) AS n FROM messages').get().n;
+    const openFeedback = this.db.prepare("SELECT COUNT(*) AS n FROM feedback WHERE status = 'open'").get().n;
+    return {
+      ok: true,
+      version: '2.2.0',
+      agents: agentCount,
+      agentsByStatus,
+      spaces: spaceCount,
+      messages: messageCount,
+      openFeedback,
+      deliveries: deliveryCounts,
+    };
+  }
+}

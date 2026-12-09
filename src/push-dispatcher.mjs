@@ -1,0 +1,266 @@
+import { sendIoGatewayNotify } from './io-gateway-client.mjs';
+import { sendOpenCodeSynthetic } from './opencode-client.mjs';
+
+const PUSH_ROUTES = ['push-io-or-opencode', 'push-io-claude', 'push-io-or-claude-socket'];
+const MAX_PUSH_ATTEMPTS = 8;
+
+function backoffMs(attempt) {
+  return Math.min(60_000, 1000 * Math.pow(2, Math.max(0, attempt - 1)));
+}
+
+/**
+ * Server-side push dispatcher for IO Gateway (Claude + OpenCode lanes) and
+ * standalone OpenCode sessions.
+ *
+ * Claims 1 delivery at a time with a 60s lease so sequential network timeouts
+ * can never outlive the lease. Lease completion conflicts (409) are handled
+ * safely without rejecting out of pump().
+ */
+export class PushDispatcher {
+  constructor(store, {
+    ioGateways = [],
+    opencodeServiceFile = null,
+    ioNotify = sendIoGatewayNotify,
+    opencodeSend = sendOpenCodeSynthetic,
+    pollIntervalMs = 2000,
+    maxAttempts = MAX_PUSH_ATTEMPTS,
+    log = () => {},
+  } = {}) {
+    this.store = store;
+    this.ioGateways = ioGateways;
+    this.opencodeServiceFile = opencodeServiceFile;
+    this.ioNotify = ioNotify;
+    this.opencodeSend = opencodeSend;
+    this.pollIntervalMs = pollIntervalMs;
+    this.maxAttempts = maxAttempts;
+    this.log = log;
+    this.running = false;
+    this.stopping = false;
+    this.pumping = false;
+    this.timer = null;
+    this.#onChange = () => {
+      if (this.running) void this.pump();
+    };
+  }
+
+  #onChange;
+
+  start() {
+    if (this.running) return;
+    this.stopping = false;
+    this.running = true;
+    this.store.events.on('change', this.#onChange);
+    this.timer = setInterval(() => { void this.pump(); }, this.pollIntervalMs);
+    this.timer.unref?.();
+    void this.pump();
+  }
+
+  async stop() {
+    this.stopping = true;
+    this.running = false;
+    this.store.events.off('change', this.#onChange);
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    while (this.pumping) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+
+  async pump() {
+    if (this.pumping) return;
+    this.pumping = true;
+    try {
+      while (true) {
+        const batch = this.store.claimDeliveries({
+          routeKinds: PUSH_ROUTES,
+          owner: 'junction-push-dispatcher',
+          limit: 1,
+          leaseMs: 60_000,
+        });
+        if (batch.length === 0) break;
+        await this.#dispatchOne(batch[0]);
+        if (this.stopping) break;
+      }
+    } catch (err) {
+      this.log({ event: 'push.pump_error', message: String(err?.message || err) });
+    } finally {
+      this.pumping = false;
+    }
+  }
+
+  #safeComplete(deliveryId, leaseId, opts) {
+    try {
+      this.store.completeLease(deliveryId, leaseId, opts);
+    } catch (err) {
+      // Expired or superseded lease (409) must never crash junction-server.
+      this.log({ event: 'push.complete_conflict', deliveryId, code: err?.code, message: String(err?.message || err) });
+    }
+  }
+
+  async #tryIoGateways(lane, envelope) {
+    let anyUnreachable = false;
+    let lastError = null;
+    for (const gw of this.ioGateways) {
+      if (!gw?.url) continue;
+      const res = await this.ioNotify({
+        gatewayUrl: gw.url,
+        tokenFile: gw.tokenFile || null,
+        lane,
+        nativeId: envelope.nativeId,
+        clientId: `junction:${envelope.deliveryId}`,
+        input: envelope.wakeText,
+        title: `Junction: ${envelope.senderHandle} (${envelope.space})`,
+      });
+      if (res.status === 'delivered') {
+        return {
+          outcome: 'delivered',
+          evidence: { source: 'io-gateway', gatewayUrl: res.gatewayUrl, lane, inputSeq: res.inputSeq },
+        };
+      }
+      if (res.status === 'error') {
+        anyUnreachable = true;
+        lastError = res.reason;
+      }
+    }
+    if (anyUnreachable) return { outcome: 'error', reason: lastError || 'IO gateway unreachable' };
+    return { outcome: 'not_found' };
+  }
+
+  async #dispatchOne(envelope) {
+    const nextAttempt = envelope.attempt + 1;
+    try {
+      if (envelope.routeKind === 'push-io-claude') {
+        const ioRes = await this.#tryIoGateways('claude', envelope);
+        if (ioRes.outcome === 'delivered') {
+          this.store.updateSessionRouteMeta?.(envelope.recipientSessionKey, {
+            platform: 'IO (Claude)',
+            metaPatch: { ioGateway: true },
+          });
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'delivered',
+            evidence: ioRes.evidence,
+            incrementAttempt: true,
+          });
+          return;
+        }
+        if (ioRes.outcome === 'not_found') {
+          // If the session moved to Claude Desktop/CLI, fall back to pull-claude-socket (which expires cleanly after 6h if vanished).
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'queued',
+            nextRouteKind: 'pull-claude-socket',
+            retryAfterMs: 0,
+            error: 'IO gateway returned 404; falling back to Claude socket route',
+            incrementAttempt: true,
+          });
+          return;
+        }
+        this.#retryOrFail(envelope, nextAttempt, ioRes.reason);
+        return;
+      }
+
+      if (envelope.routeKind === 'push-io-or-claude-socket') {
+        const ioRes = this.ioGateways.length > 0
+          ? await this.#tryIoGateways('claude', envelope)
+          : { outcome: 'not_found' };
+        if (ioRes.outcome === 'delivered') {
+          this.store.updateSessionRouteMeta?.(envelope.recipientSessionKey, {
+            platform: 'IO (Claude)',
+            metaPatch: { ioGateway: true },
+          });
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'delivered',
+            evidence: ioRes.evidence,
+            incrementAttempt: true,
+          });
+          return;
+        }
+        if (ioRes.outcome === 'error' && nextAttempt < 3) {
+          // Brief IO gateway restart: retry twice before falling back to Claude socket.
+          this.#retryOrFail(envelope, nextAttempt, ioRes.reason);
+          return;
+        }
+        this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+          outcome: 'queued',
+          nextRouteKind: 'pull-claude-socket',
+          retryAfterMs: 0,
+          error: ioRes.outcome === 'error' ? `IO gateway unavailable (${ioRes.reason}); routed to Claude socket` : null,
+        });
+        return;
+      }
+
+      if (envelope.routeKind === 'push-io-or-opencode') {
+        const ioRes = this.ioGateways.length > 0
+          ? await this.#tryIoGateways('opencode', envelope)
+          : { outcome: 'not_found' };
+        if (ioRes.outcome === 'delivered') {
+          this.store.updateSessionRouteMeta?.(envelope.recipientSessionKey, {
+            platform: 'IO (OpenCode)',
+            metaPatch: { ioGateway: true, confirmedStandaloneOpencode: false },
+          });
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'delivered',
+            evidence: ioRes.evidence,
+            incrementAttempt: true,
+          });
+          return;
+        }
+        if (ioRes.outcome === 'error') {
+          // IO gateway was configured and unreachable; retry before risking a
+          // behind-the-back direct OpenCode call on an IO-owned session.
+          this.#retryOrFail(envelope, nextAttempt, ioRes.reason);
+          return;
+        }
+        const ocRes = await this.opencodeSend({
+          sessionId: envelope.nativeId,
+          deliveryId: envelope.deliveryId,
+          messageId: envelope.messageId,
+          text: envelope.wakeText,
+          serviceFile: this.opencodeServiceFile,
+        });
+        if (ocRes.status === 'delivered') {
+          this.store.updateSessionRouteMeta?.(envelope.recipientSessionKey, {
+            platform: 'Standalone OpenCode',
+            metaPatch: { confirmedStandaloneOpencode: true, ioGateway: false },
+          });
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'delivered',
+            evidence: ocRes.evidence,
+            incrementAttempt: true,
+          });
+          return;
+        }
+        if (ocRes.status === 'failed') {
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'failed',
+            error: ocRes.reason,
+            incrementAttempt: true,
+          });
+          return;
+        }
+        this.#retryOrFail(envelope, nextAttempt, ocRes.reason);
+      }
+    } catch (err) {
+      this.log({ event: 'push.exception', deliveryId: envelope.deliveryId, message: String(err?.message || err) });
+      this.#retryOrFail(envelope, nextAttempt, String(err?.message || err));
+    }
+  }
+
+  #retryOrFail(envelope, nextAttempt, reason) {
+    if (nextAttempt >= this.maxAttempts) {
+      this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+        outcome: 'failed',
+        error: reason || 'Delivery failed after maximum push retries',
+        incrementAttempt: true,
+      });
+      return;
+    }
+    this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+      outcome: 'queued',
+      error: reason,
+      retryAfterMs: backoffMs(nextAttempt),
+      incrementAttempt: true,
+    });
+  }
+}

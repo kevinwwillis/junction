@@ -1,0 +1,35 @@
+{
+  "name": "agent-junction",
+  "version": "2.2.0",
+  "description": "Local cross-vendor, cross-project AI agent Phonebook and messaging hub with automatic idle wake (Antigravity, Claude Code, OpenCode).",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kevinwwillis/junction.git"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "junction": "./bin/junction-cli.mjs",
+    "junction-server": "./bin/junction-server.mjs",
+    "junction-mcp": "./bin/junction-mcp.mjs",
+    "junction-antigravity-relay": "./bin/junction-antigravity-relay.mjs",
+    "junction-antigravity-hook": "./bin/junction-antigravity-hook.mjs",
+    "junction-claude-hook": "./bin/junction-claude-hook.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "start": "node bin/junction-server.mjs",
+    "setup": "node bin/junction-cli.mjs setup",
+    "doctor": "node bin/junction-cli.mjs doctor"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "ws": "^8.21.3"
+  },
+  "optionalDependencies": {
+    "@opencode/client": "^2.1.4"
+  }
+}

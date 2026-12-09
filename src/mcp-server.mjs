@@ -1,0 +1,322 @@
+import { dirname, isAbsolute, join, basename } from 'node:path';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { JunctionError } from './errors.mjs';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export const JUNCTION_V2_INSTRUCTIONS = [
+  'Junction is a local cross-vendor, cross-project agent Phonebook and messaging hub (Antigravity, Claude Code, OpenCode) with automatic idle wake.',
+  'Standing project/topic managers register once with `register` using a `<domain>-<role>` handle (not a bare repo name), a pure job-title `displayName` (no vendor suffix; `platform` is auto-detected), `ownedRepos`, `tags`, and a 1-2 sentence `description` ("Manages <scope>. Contact me for <requests>.").',
+  'Subagents and throwaway chats do not register.',
+  'Use `list_agents` (with optional `query`) to discover peers; `send_message` wakes idle recipients automatically (full text inline <1,500 chars; doorbell + `read_messages` >=1,500 chars up to 64 KB); call `ack_message` after reading and never poll `read_receipt` in a loop.',
+  'You cannot message an unregistered session — if a peer is not in `list_agents`, ask the user to have that agent register first.',
+  'Pass `takeover: true` only when intentionally replacing an active owner (transfers their unread messages for that handle to you); call `unregister` when stepping down.',
+  'Hit a bug, friction, or missing feature in Junction? Call `feedback` (works even if unregistered) to send bug reports or feature requests directly to `junction-manager`.',
+  'You do not need to read internal architecture docs to use Junction.',
+].join(' ');
+
+const toolDef = (name, description, properties, required = []) => ({
+  name,
+  description,
+  inputSchema: {
+    type: 'object',
+    properties,
+    required,
+    additionalProperties: false,
+  },
+});
+
+export const JUNCTION_V2_TOOLS = [
+  toolDef(
+    'register',
+    'Register or update this session in the Junction Phonebook. Every standing project/topic manager should register with a clear <domain>-<role> handle (never a bare repo name), a pure job-title displayName (no vendor suffix — platform is auto-detected), ownedRepos, tags, and a 1-2 sentence description stating what you manage and when other agents should contact you. Omitted optional fields are preserved on re-register. Claiming an active handle held by another session requires takeover: true (which audits, notifies the displaced session if live, and transfers unacknowledged messages for that handle to you); dormant/offline handles can be claimed without takeover: true.',
+    {
+      handle: {
+        type: 'string',
+        description: 'Lowercase <domain>-<role> slug naming your ROLE, not a bare repo name (e.g. "api-manager", "frontend-manager", "junction-manager" — never bare "my-repo"). Must match ^[a-z][a-z0-9-]{0,49}$.',
+      },
+      displayName: {
+        type: 'string',
+        description: 'Pure human job title for this role (e.g. "Backend API Manager", "Docs Maintainer"). Do NOT append "(Antigravity)" or other vendor suffixes — Junction auto-detects platform.',
+      },
+      description: {
+        type: 'string',
+        description: 'Required on initial registration (1-2 sentences written for OTHER agents). Pattern: "Manages <ongoing systems/repos/decisions>. Contact me for <concrete requests>." Preserved automatically on partial re-register.',
+      },
+      tags: {
+        type: 'array',
+        items: { type: 'string' },
+        maxItems: 20,
+        description: 'Optional short lowercase topic keywords for Phonebook search (e.g. ["api", "postgres", "auth", "docker"]).',
+      },
+      ownedRepos: {
+        type: 'array',
+        items: { type: 'string' },
+        maxItems: 20,
+        description: 'Optional repo or folder paths this agent owns (e.g. ["~/projects/backend", "~/projects/web"]).',
+      },
+      workspace: {
+        type: 'string',
+        description: 'Optional single repo/folder path alias merged into ownedRepos.',
+      },
+      spaces: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional extra space IDs to join in addition to "general".',
+      },
+      takeover: {
+        type: 'boolean',
+        description: 'Pass true only when intentionally replacing an active owner (transfers their unread messages for this handle to you). Not required for dormant or offline handles.',
+      },
+    },
+    ['handle']
+  ),
+  toolDef(
+    'unregister',
+    'Cleanly step down from Junction: releases your handle, removes space memberships, and marks this session deregistered while keeping historical receipts and audit logs intact.',
+    {}
+  ),
+  toolDef(
+    'list_agents',
+    'Browse or search the Junction Phonebook. By default returns active agents first, followed by dormant agents (silent >7d but still wakeable by direct message), with platform, sessionTitle, tags, ownedRepos, unreadCount, registeredAt, and lastContactAgo.',
+    {
+      space: { type: 'string', description: 'Optional space ID to filter by.' },
+      query: { type: 'string', description: 'Optional case-insensitive substring search across handle, displayName, description, tags, ownedRepos, platform, and sessionTitle.' },
+      includeInactive: { type: 'boolean', description: 'Also include offline and deregistered sessions.' },
+      includeUnnamed: { type: 'boolean', description: 'Include sessions whose handle was displaced by a takeover.' },
+    }
+  ),
+  toolDef(
+    'send_message',
+    'Send a message to one or more registered agents (by handle or sessionKey), reply to a message, or broadcast to active agents in a space. Short messages (<1,500 chars) wake the recipient with the full text inline; longer messages (up to 64 KB) send a doorbell with a preview.',
+    {
+      recipients: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 64, description: 'Recipient handles or sessionKeys (can reach both active and dormant agents). Omit when using broadcast: true or replying to the original sender.' },
+      text: { type: 'string', minLength: 1, maxLength: 65536, description: 'Message text (up to 64 KB).' },
+      space: { type: 'string', description: 'Target space ID (defaults to "general", or inferred from replyTo).' },
+      replyTo: { type: 'string', description: 'Optional messageId being replied to.' },
+      broadcast: { type: 'boolean', description: 'Send to all other active registered members in the space (skips dormant/offline agents).' },
+      clientMessageId: { type: 'string', description: 'Optional idempotency key for safe retries.' },
+    },
+    ['text']
+  ),
+  toolDef(
+    'read_messages',
+    'Read messages addressed to this session (unread inbox by default, or a specific messageId).',
+    {
+      messageId: { type: 'string', description: 'Fetch a specific message addressed to this session.' },
+      space: { type: 'string', description: 'Filter inbox by space ID.' },
+      unreadOnly: { type: 'boolean', description: 'Only return unacknowledged messages (default true unless messageId is set).' },
+      limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max messages to return (default 20).' },
+      markAck: { type: 'boolean', description: 'If true, acknowledge returned messages in the same call.' },
+    }
+  ),
+  toolDef(
+    'ack_message',
+    'Explicitly acknowledge one or more messages addressed to this session after reading them.',
+    {
+      messageId: { type: 'string', description: 'Single messageId to acknowledge.' },
+      messageIds: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 50, description: 'Multiple messageIds to acknowledge.' },
+    }
+  ),
+  toolDef(
+    'read_receipt',
+    'Inspect per-recipient delivery states (queued, leased, sent, delivered, acknowledged, failed) and diagnostics for a message you sent or received.',
+    {
+      messageId: { type: 'string', description: 'Message ID to inspect.' },
+    },
+    ['messageId']
+  ),
+  toolDef(
+    'manage_space',
+    'List, create, join, or leave named Junction spaces.',
+    {
+      action: { type: 'string', enum: ['list', 'create', 'join', 'leave'] },
+      space: { type: 'string', description: 'Space ID (required for create, join, leave).' },
+      name: { type: 'string', description: 'Optional display name when creating a space.' },
+    },
+    ['action']
+  ),
+  toolDef(
+    'feedback',
+    'Send Junction bug reports, friction notes, or feature requests directly to junction-manager (stored durably and wakes junction-manager). Works even if this session is not registered in Junction.',
+    {
+      kind: {
+        type: 'string',
+        enum: ['bug', 'feature', 'friction', 'suggestion'],
+        description: 'Category of feedback (default "suggestion").',
+      },
+      summary: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 200,
+        description: 'Short one-line summary of the issue, friction, or feature request.',
+      },
+      details: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 8192,
+        description: 'Concrete details (up to 8 KiB UTF-8): what you tried, what happened vs. expected, or what capability would help.',
+      },
+      tool: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 60,
+        description: 'Optional Junction tool or surface this relates to (e.g. "register", "list_agents", "send_message", "wake", "opencode").',
+      },
+    },
+    ['summary', 'details']
+  ),
+];
+
+/**
+ * Extract verified caller identity from MCP request `_meta` (and Claude hook DB).
+ * Never trusts model-supplied arguments for identity.
+ */
+export function resolveCallerIdentity(meta = {}, { claudeBindings = null, getClaudeBindings = null, env = process.env } = {}) {
+  const m = meta && typeof meta === 'object' ? meta : {};
+
+  // 1. Google Antigravity: requires conversation_id, root_conversation_id, artifacts_dir.
+  // Subagents collapse onto their root_conversation_id.
+  const agyChat = m['antigravity.google/conversation_id'];
+  const agyRoot = m['antigravity.google/root_conversation_id'];
+  const agyArtifacts = m['antigravity.google/artifacts_dir'];
+  if (typeof agyChat === 'string' && typeof agyRoot === 'string' && typeof agyArtifacts === 'string') {
+    if (!UUID_RE.test(agyChat) || !UUID_RE.test(agyRoot) || !isAbsolute(agyArtifacts) || basename(agyArtifacts) !== agyChat) {
+      throw new JunctionError('INVALID_CALLER', 'Invalid Antigravity caller metadata', 400);
+    }
+    const brainDir = dirname(agyArtifacts);
+    const recordsDir = join(brainDir, agyRoot);
+    const appDataDir = dirname(brainDir);
+    return {
+      vendor: 'antigravity',
+      nativeId: agyRoot,
+      meta: {
+        recordsDir,
+        appDataDir,
+        sourceConversationId: agyChat,
+        collapsedSubagent: agyChat !== agyRoot,
+      },
+    };
+  }
+
+  // 2. OpenCode (standalone or IO OpenCode): supplies _meta["ai.opencode/sessionID"].
+  const ocSession = m['ai.opencode/sessionID'];
+  if (typeof ocSession === 'string' && ocSession.trim()) {
+    return {
+      vendor: 'opencode',
+      nativeId: ocSession.trim(),
+      meta: {},
+    };
+  }
+
+  // 3. Claude Code (Desktop App, CLI, or IO Claude): resolves claudecode/toolUseId via PreToolUse hook DB.
+  const claudeToolUseId = m['claudecode/toolUseId'];
+  if (typeof claudeToolUseId === 'string' && claudeToolUseId.trim()) {
+    const bindings = claudeBindings || (typeof getClaudeBindings === 'function' ? getClaudeBindings() : null);
+    if (!bindings) {
+      throw new JunctionError('UNAVAILABLE', 'Claude hook binding store is not configured for junction-mcp', 503);
+    }
+    const resolved = bindings.resolveCaller(claudeToolUseId.trim());
+    if (!resolved) {
+      throw new JunctionError(
+        'UNVERIFIED_CALLER',
+        'No verified Claude Code hook record for this tool call. Ensure junction-claude-hook is installed in ~/.claude/settings.json (PreToolUse + SessionStart).',
+        403
+      );
+    }
+    return {
+      vendor: 'claude-code',
+      nativeId: resolved.sessionId,
+      meta: {
+        ioGateway: resolved.ioGateway,
+        claudeDesktop: resolved.claudeDesktop,
+      },
+    };
+  }
+
+  // Optional explicit testing override only when JUNCTION_TEST_CALLER is set (never enabled in prod).
+  if (env.JUNCTION_TEST_CALLER) {
+    const parsed = JSON.parse(env.JUNCTION_TEST_CALLER);
+    if (parsed?.vendor && parsed?.nativeId) {
+      return { vendor: parsed.vendor, nativeId: parsed.nativeId, meta: parsed.meta || {} };
+    }
+  }
+
+  throw new JunctionError(
+    'UNVERIFIED_CALLER',
+    'Could not determine verified caller identity from MCP request metadata (expected Antigravity, OpenCode, or Claude Code metadata).',
+    403
+  );
+}
+
+export async function callJunctionRpc({ url, token, method, caller, args = {}, fetchImpl = fetch }) {
+  const res = await fetchImpl(`${url.replace(/\/+$/, '')}/api/rpc`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ method, caller, args }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const text = await res.text();
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new JunctionError('INTERNAL_ERROR', `Junction server returned non-JSON (HTTP ${res.status})`, res.status);
+  }
+  if (!res.ok) {
+    const err = parsed?.error;
+    throw new JunctionError(err?.code || 'INTERNAL_ERROR', err?.message || `HTTP ${res.status}`, res.status);
+  }
+  return parsed;
+}
+
+export function createJunctionMcpServer({
+  junctionUrl,
+  token,
+  claudeBindings = null,
+  getClaudeBindings = null,
+  fetchImpl = fetch,
+  env = process.env,
+}) {
+  const server = new Server(
+    { name: 'junction-v2', version: '2.2.0' },
+    { capabilities: { tools: {} }, instructions: JUNCTION_V2_INSTRUCTIONS }
+  );
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: JUNCTION_V2_TOOLS,
+  }));
+
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const method = request.params.name;
+    const args = request.params.arguments ?? {};
+    const requestMeta = request.params._meta ?? extra?._meta ?? {};
+    try {
+      const caller = resolveCallerIdentity(requestMeta, { claudeBindings, getClaudeBindings, env });
+      const result = await callJunctionRpc({
+        url: junctionUrl,
+        token,
+        method,
+        caller,
+        args,
+        fetchImpl,
+      });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+      };
+    } catch (error) {
+      const code = error instanceof JunctionError ? error.code : 'INTERNAL_ERROR';
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ error: { code, message } }, null, 2) }],
+      };
+    }
+  });
+
+  return server;
+}
