@@ -37,12 +37,17 @@ export function resolveBinPaths(rootDir = REPO_ROOT) {
   };
 }
 
-function systemdQuote(value) {
+function systemdQuoteArg(value) {
   const escaped = String(value)
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
     .replace(/%/g, '%%');
   return `"${escaped}"`;
+}
+
+function systemdEscapePath(value) {
+  // systemd WorkingDirectory= does not strip quotes; only % specifiers need escaping.
+  return String(value).replace(/%/g, '%%');
 }
 
 export function renderSystemdUnit({
@@ -56,8 +61,8 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=${systemdQuote(rootDir)}
-ExecStart=${systemdQuote(nodePath)} ${systemdQuote(serverBin)}
+WorkingDirectory=${systemdEscapePath(rootDir)}
+ExecStart=${systemdQuoteArg(nodePath)} ${systemdQuoteArg(serverBin)}
 Restart=on-failure
 RestartSec=2
 Environment=NODE_ENV=production

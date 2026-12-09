@@ -16,14 +16,14 @@ afterEach(async () => {
 });
 
 describe('junction setup and junction doctor', () => {
-  it('renders portable systemd unit with quoted paths containing spaces or %', () => {
+  it('renders portable systemd unit with unquoted WorkingDirectory and quoted ExecStart paths', () => {
     const unit = renderSystemdUnit({
       nodePath: '/usr/local/bin/node',
       serverBin: '/opt/My Projects/100%junction/bin/junction-server.mjs',
       rootDir: '/opt/My Projects/100%junction',
     });
-    assert.ok(unit.includes('WorkingDirectory="/opt/My Projects/100%%junction"'));
-    assert.ok(unit.includes('ExecStart="/usr/local/bin/node" "/opt/My Projects/100%%junction/bin/junction-server.mjs"'));
+    assert.ok(unit.includes('WorkingDirectory=/opt/My Projects/100%%junction\n'));
+    assert.ok(unit.includes('ExecStart="/usr/local/bin/node" "/opt/My Projects/100%%junction/bin/junction-server.mjs"\n'));
     assert.ok(!unit.includes('/home/'));
   });
 
