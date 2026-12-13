@@ -170,6 +170,18 @@ export const JUNCTION_V2_TOOLS = [
 ];
 
 /**
+ * Returns true when the current process runs inside an IO Agent Gateway worker
+ * (Claude, OpenCode, or Antigravity `agy acp` child with non-secret IO markers).
+ */
+export function isIoGatewayEnv(env = process.env) {
+  return Boolean(
+    (typeof env?.IO_GATEWAY_NOTIFY_SOCKET === 'string' && env.IO_GATEWAY_NOTIFY_SOCKET.trim())
+    || (typeof env?.IO_GATEWAY_CHANNEL === 'string' && env.IO_GATEWAY_CHANNEL.trim())
+    || (typeof env?.GATEWAY_WORKER_URL === 'string' && env.GATEWAY_WORKER_URL.trim())
+  );
+}
+
+/**
  * Extract verified caller identity from MCP request `_meta` (and Claude hook DB).
  * Never trusts model-supplied arguments for identity.
  */
@@ -188,6 +200,12 @@ export function resolveCallerIdentity(meta = {}, { claudeBindings = null, getCla
     const brainDir = dirname(agyArtifacts);
     const recordsDir = join(brainDir, agyRoot);
     const appDataDir = dirname(brainDir);
+    const ioGateway = isIoGatewayEnv(env);
+    const ioTitle = ioGateway
+      && typeof env?.IO_GATEWAY_SESSION_TITLE === 'string'
+      && env.IO_GATEWAY_SESSION_TITLE.trim()
+      ? env.IO_GATEWAY_SESSION_TITLE.trim().slice(0, 200)
+      : null;
     return {
       vendor: 'antigravity',
       nativeId: agyRoot,
@@ -196,6 +214,8 @@ export function resolveCallerIdentity(meta = {}, { claudeBindings = null, getCla
         appDataDir,
         sourceConversationId: agyChat,
         collapsedSubagent: agyChat !== agyRoot,
+        ioGateway,
+        ...(ioTitle ? { sessionTitle: ioTitle } : {}),
       },
     };
   }

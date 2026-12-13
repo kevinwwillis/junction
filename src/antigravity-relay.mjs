@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { basename, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { defaultStateDir, ensurePrivateDir } from './config.mjs';
+import { isIoGatewayEnv } from './mcp-server.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -619,6 +620,7 @@ export class AntigravityRelayRunner {
 }
 
 export function buildAgyPreInvocationHookOutput(event, { relayBinary, env = process.env } = {}) {
+  if (isIoGatewayEnv(env)) return {};
   const chatId = event?.conversationId;
   if (event?.invocationNum !== 0 || typeof chatId !== 'string' || !chatId) return {};
   const appDataDir = event?.appDataDir || env.ANTIGRAVITY_APP_DATA_DIR || '';

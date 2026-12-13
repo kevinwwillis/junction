@@ -2,7 +2,7 @@
 import { readFileSync, readlinkSync } from 'node:fs';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { loadConfig } from '../src/config.mjs';
-import { createJunctionMcpServer } from '../src/mcp-server.mjs';
+import { createJunctionMcpServer, isIoGatewayEnv } from '../src/mcp-server.mjs';
 import { ClaudeBindingStore, defaultClaudeBindingsPath, processAncestry } from '../src/claude-bindings.mjs';
 import { ClaudeSocketWorker } from '../src/claude-worker.mjs';
 import { AntigravityLocalStore, antigravityStateDir, findAntigravityEnginePid } from '../src/antigravity-relay.mjs';
@@ -14,10 +14,11 @@ if (!cfg.token || cfg.token.length < 16) {
   process.exit(1);
 }
 
-// If running inside Antigravity, record our PID once so the global sidecar knows MCP tools are loaded,
-// then close the local SQLite handle immediately.
+// If running inside Antigravity Desktop / standalone agy (not IO-hosted agy acp),
+// record our PID once so the global sidecar knows MCP tools are loaded, then close immediately.
 const agyEngine = findAntigravityEnginePid();
-if (agyEngine) {
+const ioHostedEnv = isIoGatewayEnv(process.env);
+if (agyEngine && !ioHostedEnv) {
   try {
     const agyStore = new AntigravityLocalStore(antigravityStateDir(cfg.stateDir));
     try {
@@ -53,7 +54,7 @@ function ensureClaudeSupport() {
   if (claudeBindings) return claudeBindings;
   try {
     claudeBindings = new ClaudeBindingStore(defaultClaudeBindingsPath(cfg.stateDir));
-    if (!process.env.GATEWAY_WORKER_URL && !claudeWorker) {
+    if (!ioHostedEnv && !claudeWorker) {
       claudeWorker = new ClaudeSocketWorker({
         junctionUrl: cfg.url,
         token: cfg.token,

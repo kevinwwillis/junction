@@ -1,7 +1,7 @@
 import { sendIoGatewayNotify } from './io-gateway-client.mjs';
 import { sendOpenCodeSynthetic } from './opencode-client.mjs';
 
-const PUSH_ROUTES = ['push-io-or-opencode', 'push-io-claude', 'push-io-or-claude-socket'];
+const PUSH_ROUTES = ['push-io-or-opencode', 'push-io-claude', 'push-io-or-claude-socket', 'push-io-antigravity'];
 const MAX_PUSH_ATTEMPTS = 8;
 
 function backoffMs(attempt) {
@@ -9,8 +9,8 @@ function backoffMs(attempt) {
 }
 
 /**
- * Server-side push dispatcher for IO Gateway (Claude + OpenCode lanes) and
- * standalone OpenCode sessions.
+ * Server-side push dispatcher for IO Gateway (Antigravity, Claude, and
+ * OpenCode lanes) and standalone OpenCode sessions.
  *
  * Claims 1 delivery at a time with a 60s lease so sequential network timeouts
  * can never outlive the lease. Lease completion conflicts (409) are handled
@@ -144,6 +144,40 @@ export class PushDispatcher {
   async #dispatchOne(envelope) {
     const nextAttempt = envelope.attempt + 1;
     try {
+      if (envelope.routeKind === 'push-io-antigravity') {
+        const ioRes = this.ioGateways.length > 0
+          ? await this.#tryIoGateways('antigravity', envelope)
+          : { outcome: 'not_found' };
+        if (ioRes.outcome === 'delivered') {
+          this.store.updateSessionRouteMeta?.(envelope.recipientSessionKey, {
+            platform: 'IO (Antigravity)',
+            metaPatch: { ioGateway: true },
+          });
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'delivered',
+            evidence: ioRes.evidence,
+            incrementAttempt: true,
+          });
+          return;
+        }
+        if (ioRes.outcome === 'not_found') {
+          // If the conversation was reopened in Antigravity Desktop/CLI (or no IO gateway is configured),
+          // fall back to pull-antigravity (which expires cleanly after 6h if vanished).
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'queued',
+            nextRouteKind: 'pull-antigravity',
+            retryAfterMs: 0,
+            error: this.ioGateways.length > 0
+              ? 'IO gateway returned 404; falling back to Antigravity relay route'
+              : 'No IO gateway configured; falling back to Antigravity relay route',
+            incrementAttempt: true,
+          });
+          return;
+        }
+        this.#retryOrFail(envelope, nextAttempt, ioRes.reason);
+        return;
+      }
+
       if (envelope.routeKind === 'push-io-claude') {
         const ioRes = await this.#tryIoGateways('claude', envelope);
         if (ioRes.outcome === 'delivered') {

@@ -490,4 +490,129 @@ describe('PushDispatcher (IO Prod + Standalone OpenCode)', () => {
     assert.equal(delTransient.state, 'queued');
     assert.equal(delTransient.routeKind, 'pull-claude-socket');
   });
+
+  it('delivers IO-hosted Antigravity (agy acp) via push-io-antigravity over notify.sock, falls back to pull-antigravity on 404, and protects it from Desktop liveness', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'junction-io-agy-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const sockPath = join(dir, 'notify.sock');
+    const ioAgyId = '77777777-7777-7777-7777-777777777777';
+    const movedAgyId = '88888888-8888-8888-8888-888888888888';
+    const desktopAgyId = '99999999-9999-9999-9999-999999999999';
+
+    const unixGw = await startMockIoUnixGateway({
+      socketPath: sockPath,
+      ownedSessions: new Set([`antigravity:${ioAgyId}`]),
+    });
+
+    const store = new JunctionStore(join(dir, 'junction.db'));
+    cleanups.push(() => store.close());
+    const sharedAppDir = '/home/alice/.gemini/antigravity';
+    const sender = {
+      vendor: 'antigravity',
+      nativeId: desktopAgyId,
+      meta: { appDataDir: sharedAppDir, recordsDir: `${sharedAppDir}/brain/${desktopAgyId}`, ioGateway: false },
+    };
+    const ioAgy = {
+      vendor: 'antigravity',
+      nativeId: ioAgyId,
+      meta: {
+        appDataDir: sharedAppDir,
+        recordsDir: `${sharedAppDir}/brain/${ioAgyId}`,
+        ioGateway: true,
+        sessionTitle: 'IO Hosted Agy',
+      },
+    };
+    const movedAgy = {
+      vendor: 'antigravity',
+      nativeId: movedAgyId,
+      meta: { appDataDir: sharedAppDir, recordsDir: `${sharedAppDir}/brain/${movedAgyId}`, ioGateway: true },
+    };
+
+    store.register(sender, { handle: 'desktop-agy', description: 'Desktop Antigravity sender. Contact me for tests.' });
+    const regIo = store.register(ioAgy, { handle: 'io-agy', description: 'IO-hosted Antigravity manager. Contact me for IO Agy tests.' });
+    store.register(movedAgy, { handle: 'moved-agy', description: 'Moved IO Antigravity session. Contact me for fallback tests.' });
+
+    assert.equal(regIo.agent.platform, 'IO (Antigravity)');
+    assert.equal(regIo.agent.routeKind, 'push-io-antigravity');
+    assert.equal(regIo.agent.sessionTitle, 'IO Hosted Agy');
+
+    // Desktop sidecar liveness list excludes IO-hosted Antigravity even when sharing appDataDir
+    const forLiveness = store.listSessionsForLiveness({ vendor: 'antigravity', appDataDir: sharedAppDir });
+    assert.deepEqual(forLiveness.map((s) => s.nativeId), [desktopAgyId]);
+
+    // Belt-and-suspenders: applyLivenessReport refuses not_found/archived on IO-hosted Antigravity
+    const rep = store.applyLivenessReport([{ sessionKey: `antigravity:${ioAgyId}`, outcome: 'not_found' }]);
+    assert.equal(rep.deregistered, 0);
+    assert.equal(store.getSession(`antigravity:${ioAgyId}`).status, 'active');
+
+    // Push delivery over notify.sock succeeds for IO-owned session and falls back to pull-antigravity on 404
+    const sent = store.sendMessage(sender, {
+      recipients: ['io-agy', 'moved-agy'],
+      text: 'Hello IO Antigravity over notify.sock',
+    });
+    const dispatcher = new PushDispatcher(store, { ioGateways: [{ socketPath: sockPath }] });
+    await dispatcher.pump();
+
+    const receipt = store.readReceipt(sender, { messageId: sent.messageId });
+    const byHandle = Object.fromEntries(receipt.deliveries.map((d) => [d.recipient, d]));
+    assert.equal(byHandle['io-agy'].state, 'delivered');
+    assert.equal(byHandle['io-agy'].evidence.source, 'io-gateway');
+    assert.equal(byHandle['io-agy'].evidence.lane, 'antigravity');
+    assert.equal(byHandle['io-agy'].evidence.gatewayUrl, unixGw.url);
+    assert.equal(byHandle['moved-agy'].state, 'queued');
+    assert.equal(byHandle['moved-agy'].routeKind, 'pull-antigravity');
+
+    // Switching the session back to Antigravity Desktop updates platform, title, and route via syncCallerMeta
+    // without leaving a stale sessionTitle inside meta JSON
+    assert.equal(store.getSession(`antigravity:${ioAgyId}`).meta.sessionTitle, undefined);
+    store.syncCallerMeta({
+      vendor: 'antigravity',
+      nativeId: ioAgyId,
+      meta: {
+        appDataDir: sharedAppDir,
+        recordsDir: `${sharedAppDir}/brain/${ioAgyId}`,
+        ioGateway: true,
+        sessionTitle: 'Renamed IO Agy',
+      },
+    });
+    assert.equal(store.getSession(`antigravity:${ioAgyId}`).sessionTitle, 'Renamed IO Agy');
+    assert.equal(store.getSession(`antigravity:${ioAgyId}`).meta.sessionTitle, undefined);
+
+    store.syncCallerMeta({
+      vendor: 'antigravity',
+      nativeId: ioAgyId,
+      meta: { appDataDir: sharedAppDir, recordsDir: `${sharedAppDir}/brain/${ioAgyId}`, ioGateway: false },
+    });
+    const switched = store.getSession(`antigravity:${ioAgyId}`);
+    assert.equal(switched.platform, 'Antigravity Desktop');
+    assert.equal(switched.routeKind, 'pull-antigravity');
+    assert.equal(switched.sessionTitle, 'Renamed IO Agy');
+
+    // IO gateway unavailability retries on push-io-antigravity before failing cleanly without misrouting
+    const sentErr = store.sendMessage(sender, { recipients: ['moved-agy'], text: 'Gateway down test' });
+    const downDispatcher = new PushDispatcher(store, {
+      ioGateways: [{ socketPath: join(dir, 'missing-io.sock') }],
+      maxAttempts: 2,
+    });
+    await downDispatcher.pump();
+    const retryDel = store.readReceipt(sender, { messageId: sentErr.messageId }).deliveries[0];
+    assert.equal(retryDel.state, 'queued');
+    assert.equal(retryDel.routeKind, 'push-io-antigravity');
+    assert.equal(retryDel.attempt, 1);
+
+    store.db.prepare('UPDATE deliveries SET retry_at = 0 WHERE message_id = ?').run(sentErr.messageId);
+    await downDispatcher.pump();
+    const downDel = store.readReceipt(sender, { messageId: sentErr.messageId }).deliveries[0];
+    assert.equal(downDel.state, 'failed');
+    assert.equal(downDel.routeKind, 'push-io-antigravity');
+    assert.equal(downDel.attempt, 2);
+
+    // When no IO gateway is configured at all, push-io-antigravity falls back to pull-antigravity
+    const sentNoGw = store.sendMessage(sender, { recipients: ['moved-agy'], text: 'No IO gateway configured' });
+    const noGwDispatcher = new PushDispatcher(store, { ioGateways: [] });
+    await noGwDispatcher.pump();
+    const noGwDel = store.readReceipt(sender, { messageId: sentNoGw.messageId }).deliveries[0];
+    assert.equal(noGwDel.state, 'queued');
+    assert.equal(noGwDel.routeKind, 'pull-antigravity');
+  });
 });

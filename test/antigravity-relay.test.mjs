@@ -147,5 +147,15 @@ describe('Antigravity relay delivery, transcript verification, locking, and runn
       { relayBinary: '/abs/junction-antigravity-relay.mjs', env: { ANTIGRAVITY_APP_DATA_DIR: '/home/k/.gemini/antigravity-cli' } }
     );
     assert.ok(hookOut.injectSteps[0].systemMessage.systemMessage.includes('/abs/junction-antigravity-relay.mjs'));
+
+    // Hook stays silent for IO-hosted agy acp sessions (which use push-io-antigravity instead of a pull relay)
+    const ioHookOut = buildAgyPreInvocationHookOutput(
+      { conversationId: cliChat, invocationNum: 0, appDataDir: '/home/k/.gemini/antigravity-cli' },
+      {
+        relayBinary: '/abs/junction-antigravity-relay.mjs',
+        env: { IO_GATEWAY_NOTIFY_SOCKET: '/run/user/1000/io/production/notify.sock', IO_GATEWAY_CHANNEL: 'production' },
+      }
+    );
+    assert.deepEqual(ioHookOut, {});
   });
 });

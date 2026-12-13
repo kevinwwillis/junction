@@ -35,16 +35,41 @@ describe('MCP server identity resolution and live MCP transport', () => {
 
     const rootId = '11111111-1111-1111-1111-111111111111';
     const subId = '22222222-2222-2222-2222-222222222222';
-    const caller = resolveCallerIdentity({
-      'antigravity.google/conversation_id': subId,
-      'antigravity.google/root_conversation_id': rootId,
-      'antigravity.google/artifacts_dir': `/home/alice/.gemini/antigravity/brain/${subId}`,
-    });
+    const caller = resolveCallerIdentity(
+      {
+        'antigravity.google/conversation_id': subId,
+        'antigravity.google/root_conversation_id': rootId,
+        'antigravity.google/artifacts_dir': `/home/alice/.gemini/antigravity/brain/${subId}`,
+      },
+      { env: {} }
+    );
     assert.equal(caller.vendor, 'antigravity');
     assert.equal(caller.nativeId, rootId);
     assert.equal(caller.meta.recordsDir, `/home/alice/.gemini/antigravity/brain/${rootId}`);
     assert.equal(caller.meta.appDataDir, '/home/alice/.gemini/antigravity');
     assert.equal(caller.meta.collapsedSubagent, true);
+    assert.equal(caller.meta.ioGateway, false);
+    assert.equal(caller.meta.sessionTitle, undefined);
+
+    // IO-hosted agy acp passes non-secret IO_GATEWAY_* env markers
+    const ioCaller = resolveCallerIdentity(
+      {
+        'antigravity.google/conversation_id': rootId,
+        'antigravity.google/root_conversation_id': rootId,
+        'antigravity.google/artifacts_dir': `/home/alice/.gemini/antigravity-cli/brain/${rootId}`,
+      },
+      {
+        env: {
+          IO_GATEWAY_NOTIFY_SOCKET: '/run/user/1000/io/production/notify.sock',
+          IO_GATEWAY_CHANNEL: 'production',
+          IO_GATEWAY_SESSION_TITLE: '  IO Agy Research Chat  ',
+        },
+      }
+    );
+    assert.equal(ioCaller.vendor, 'antigravity');
+    assert.equal(ioCaller.nativeId, rootId);
+    assert.equal(ioCaller.meta.ioGateway, true);
+    assert.equal(ioCaller.meta.sessionTitle, 'IO Agy Research Chat');
   });
 
   it('drives createJunctionMcpServer over InMemoryTransport end-to-end and rejects forged args.meta', async () => {
@@ -56,7 +81,7 @@ describe('MCP server identity resolution and live MCP transport', () => {
     await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
     const url = `http://127.0.0.1:${httpServer.address().port}`;
 
-    const mcpServer = createJunctionMcpServer({ junctionUrl: url, token, claudeBindings: bindings });
+    const mcpServer = createJunctionMcpServer({ junctionUrl: url, token, claudeBindings: bindings, env: {} });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: 'test-client', version: '1.0.0' });
     await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);

@@ -22,6 +22,7 @@ export const FEEDBACK_KINDS = new Set(['bug', 'feature', 'friction', 'suggestion
 export const FEEDBACK_STATUSES = new Set(['open', 'triaged', 'resolved', 'wontfix']);
 export const VALID_ROUTE_KINDS = new Set([
   'pull-antigravity',
+  'push-io-antigravity',
   'push-io-or-opencode',
   'push-io-claude',
   'push-io-or-claude-socket',
@@ -49,7 +50,10 @@ export function sessionKeyOf(vendor, nativeId) {
 }
 
 export function initialRouteKind(vendor, meta = {}) {
-  if (vendor === 'antigravity') return 'pull-antigravity';
+  if (vendor === 'antigravity') {
+    if (meta.ioGateway === true) return 'push-io-antigravity';
+    return 'pull-antigravity';
+  }
   if (vendor === 'opencode') return 'push-io-or-opencode';
   if (vendor === 'claude-code') {
     if (meta.ioGateway === true) return 'push-io-claude';
@@ -61,6 +65,7 @@ export function initialRouteKind(vendor, meta = {}) {
 
 export function detectPlatform(vendor, meta = {}) {
   if (vendor === 'antigravity') {
+    if (meta.ioGateway === true) return 'IO (Antigravity)';
     const appDir = typeof meta.appDataDir === 'string' ? meta.appDataDir : '';
     return appDir.includes('antigravity-cli') ? 'Antigravity CLI' : 'Antigravity Desktop';
   }
@@ -431,26 +436,32 @@ export class JunctionStore {
   syncCallerMeta(caller) {
     if (!caller) return;
     const sessionKey = sessionKeyOf(caller.vendor, caller.nativeId);
-    const existing = this.db.prepare('SELECT meta, status, platform, vendor FROM sessions WHERE session_key = ?').get(sessionKey);
+    const existing = this.db.prepare('SELECT meta, status, platform, vendor, session_title FROM sessions WHERE session_key = ?').get(sessionKey);
     if (!existing) return;
-    const verifiedMeta = caller.meta && typeof caller.meta === 'object' ? caller.meta : {};
+    const rawVerifiedMeta = caller.meta && typeof caller.meta === 'object' ? caller.meta : {};
+    const { sessionTitle: rawSessionTitle, ...verifiedMeta } = rawVerifiedMeta;
     const hasMeta = Object.keys(verifiedMeta).length > 0;
-    const mergedMeta = hasMeta ? { ...parseJsonObject(existing.meta), ...verifiedMeta } : parseJsonObject(existing.meta);
+    const existingMeta = parseJsonObject(existing.meta);
+    delete existingMeta.sessionTitle;
+    const mergedMeta = hasMeta ? { ...existingMeta, ...verifiedMeta } : existingMeta;
     const nextPlatform = mergePlatform(existing.vendor, mergedMeta, existing.platform);
+    const nextTitle = typeof rawSessionTitle === 'string' && rawSessionTitle.trim()
+      ? rawSessionTitle.trim().slice(0, 200)
+      : (existing.session_title ?? null);
 
     if (existing.status === 'deregistered') {
       // Preserve tombstone status and last_seen_at; only keep verified routing metadata current.
-      if (hasMeta || nextPlatform !== existing.platform) {
-        this.db.prepare('UPDATE sessions SET meta = ?, platform = ? WHERE session_key = ?')
-          .run(JSON.stringify(mergedMeta), nextPlatform, sessionKey);
+      if (hasMeta || nextPlatform !== existing.platform || nextTitle !== existing.session_title) {
+        this.db.prepare('UPDATE sessions SET meta = ?, platform = ?, session_title = ? WHERE session_key = ?')
+          .run(JSON.stringify(mergedMeta), nextPlatform, nextTitle, sessionKey);
       }
       return;
     }
 
     const now = new Date().toISOString();
     const nextStatus = (existing.status === 'dormant' || existing.status === 'offline') ? 'active' : existing.status;
-    this.db.prepare('UPDATE sessions SET meta = ?, platform = ?, status = ?, last_seen_at = ? WHERE session_key = ?')
-      .run(JSON.stringify(mergedMeta), nextPlatform, nextStatus, now, sessionKey);
+    this.db.prepare('UPDATE sessions SET meta = ?, platform = ?, session_title = ?, status = ?, last_seen_at = ? WHERE session_key = ?')
+      .run(JSON.stringify(mergedMeta), nextPlatform, nextTitle, nextStatus, now, sessionKey);
   }
 
   register(caller, args = {}) {
@@ -468,7 +479,8 @@ export class JunctionStore {
       for (const s of args.spaces) extraSpaces.push(requireSlug(s, 'space'));
     }
     const targetSpaces = [...new Set([DEFAULT_SPACE, ...extraSpaces])];
-    const verifiedMeta = caller.meta && typeof caller.meta === 'object' ? caller.meta : {};
+    const rawVerifiedMeta = caller.meta && typeof caller.meta === 'object' ? caller.meta : {};
+    const { sessionTitle: rawSessionTitle, ...verifiedMeta } = rawVerifiedMeta;
 
     const parsedTags = args.tags !== undefined ? normalizeTags(args.tags) : null;
     const parsedRepos = (args.ownedRepos !== undefined || args.workspace !== undefined)
@@ -532,12 +544,14 @@ export class JunctionStore {
         };
       }
 
+      const existingMeta = existingSelf ? parseJsonObject(existingSelf.meta) : {};
+      delete existingMeta.sessionTitle;
       const nextMeta = existingSelf
-        ? { ...parseJsonObject(existingSelf.meta), ...verifiedMeta }
+        ? { ...existingMeta, ...verifiedMeta }
         : { ...verifiedMeta };
       const platform = mergePlatform(vendor, nextMeta, existingSelf?.platform || '');
-      const sessionTitle = typeof verifiedMeta.sessionTitle === 'string' && verifiedMeta.sessionTitle.trim()
-        ? verifiedMeta.sessionTitle.trim().slice(0, 200)
+      const sessionTitle = typeof rawSessionTitle === 'string' && rawSessionTitle.trim()
+        ? rawSessionTitle.trim().slice(0, 200)
         : (existingSelf?.session_title ?? null);
 
       if (existingSelf) {
@@ -1303,6 +1317,7 @@ export class JunctionStore {
         };
       })
       .filter((s) => {
+        if (s.vendor === 'antigravity' && s.meta.ioGateway === true) return false;
         if (!appDirFilter) return true;
         if (s.meta.appDataDir) return resolve(s.meta.appDataDir) === resolve(appDirFilter);
         return Boolean(s.meta.recordsDir && isPathInside(s.meta.recordsDir, appDirFilter));
@@ -1327,6 +1342,11 @@ export class JunctionStore {
 
         if (row.status === 'deregistered') {
           continue; // Never resurrect tombstones via passive checks.
+        }
+
+        const currentMeta = parseJsonObject(row.meta);
+        if (row.vendor === 'antigravity' && currentMeta.ioGateway === true && (outcome === 'not_found' || outcome === 'archived')) {
+          continue; // Desktop sidecar liveness must never deregister IO-hosted agy acp sessions.
         }
 
         if (outcome === 'not_found' || outcome === 'archived') {
@@ -1380,7 +1400,6 @@ export class JunctionStore {
           }
         }
 
-        const currentMeta = parseJsonObject(row.meta);
         let nextMeta = currentMeta;
         if (item.metaPatch !== undefined && item.metaPatch !== null) {
           requireThat(typeof item.metaPatch === 'object' && !Array.isArray(item.metaPatch), 'metaPatch must be an object');
