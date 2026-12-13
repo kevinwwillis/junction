@@ -16,7 +16,7 @@ import { formatWakePayload } from './payload.mjs';
 
 export const DEFAULT_SPACE = 'general';
 export const MANAGER_HANDLE = 'junction-manager';
-export const VENDORS = new Set(['antigravity', 'claude-code', 'opencode']);
+export const VENDORS = new Set(['antigravity', 'claude-code', 'opencode', 'codex']);
 export const SESSION_STATUSES = new Set(['active', 'dormant', 'offline', 'deregistered']);
 export const FEEDBACK_KINDS = new Set(['bug', 'feature', 'friction', 'suggestion']);
 export const FEEDBACK_STATUSES = new Set(['open', 'triaged', 'resolved', 'wontfix']);
@@ -27,6 +27,9 @@ export const VALID_ROUTE_KINDS = new Set([
   'push-io-claude',
   'push-io-or-claude-socket',
   'pull-claude-socket',
+  'push-io-codex',
+  'pull-codex-app',
+  'push-codex-cli',
 ]);
 export const MAX_MESSAGE_BYTES = 65536;
 export const MAX_FEEDBACK_DETAILS_BYTES = 8192;
@@ -41,7 +44,7 @@ const STATUS_SORT_RANK = {
   deregistered: 3,
 };
 
-const ALLOWED_LIVENESS_META_KEYS = new Set(['confirmedStandaloneOpencode', 'ioGateway']);
+const ALLOWED_LIVENESS_META_KEYS = new Set(['confirmedStandaloneOpencode', 'ioGateway', 'codexApp']);
 
 export function sessionKeyOf(vendor, nativeId) {
   requireThat(VENDORS.has(vendor), `Unsupported vendor: ${vendor}`);
@@ -59,6 +62,11 @@ export function initialRouteKind(vendor, meta = {}) {
     if (meta.ioGateway === true) return 'push-io-claude';
     if (meta.ioGateway === false) return 'pull-claude-socket';
     return 'push-io-or-claude-socket';
+  }
+  if (vendor === 'codex') {
+    if (meta.ioGateway === true) return 'push-io-codex';
+    if (meta.codexApp === true) return 'pull-codex-app';
+    return 'push-codex-cli';
   }
   throw new JunctionError('INVALID_ARGUMENT', `Unsupported vendor: ${vendor}`);
 }
@@ -79,6 +87,11 @@ export function detectPlatform(vendor, meta = {}) {
     if (meta.confirmedStandaloneOpencode === true) return 'Standalone OpenCode';
     if (meta.ioGateway === true) return 'IO (OpenCode)';
     return 'OpenCode';
+  }
+  if (vendor === 'codex') {
+    if (meta.ioGateway === true) return 'IO (Codex)';
+    if (meta.codexApp === true) return 'Codex Desktop';
+    return 'Codex CLI';
   }
   return vendor;
 }
@@ -1539,7 +1552,7 @@ export class JunctionStore {
           lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL,
           updated_at = ?
       WHERE state IN ('queued', 'sent')
-        AND route_kind IN ('pull-antigravity', 'pull-claude-socket')
+        AND route_kind IN ('pull-antigravity', 'pull-claude-socket', 'pull-codex-app')
         AND created_at <= ?
     `).run(nowIso, cutoffIso).changes;
   }

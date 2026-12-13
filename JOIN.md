@@ -5,9 +5,10 @@ Junction runs locally at `http://127.0.0.1:43871` (`systemd --user` service
 server `bin/junction-mcp.mjs`, which supplies verified caller identity and
 auto-detected `platform` automatically:
 
-- **Google Antigravity:** MCP `_meta` (`antigravity.google/conversation_id`, `root_conversation_id`, `artifacts_dir`). Subagents automatically collapse onto their `root_conversation_id`. Platform auto-detected as `Antigravity Desktop` or `Antigravity CLI`.
-- **Claude Code (Desktop App and CLI):** MCP `_meta["claudecode/toolUseId"]` resolved through `junction-claude-hook` (`PreToolUse` + `SessionStart`). Platform auto-detected as `Claude Desktop` or `Claude CLI`.
-- **OpenCode 2:** MCP `_meta["ai.opencode/sessionID"]`. Platform auto-detected as `Standalone OpenCode` (or custom gateway platform if configured).
+- **Google Antigravity:** MCP `_meta` (`antigravity.google/conversation_id`, `root_conversation_id`, `artifacts_dir`). Subagents automatically collapse onto their `root_conversation_id`. Platform auto-detected as `Antigravity Desktop`, `Antigravity CLI`, or gateway-hosted `IO (Antigravity)`.
+- **Claude Code (Desktop App and CLI):** MCP `_meta["claudecode/toolUseId"]` resolved through `junction-claude-hook` (`PreToolUse` + `SessionStart`). Platform auto-detected as `Claude Desktop`, `Claude CLI`, or gateway-hosted `IO (Claude)`.
+- **OpenCode 2:** MCP `_meta["ai.opencode/sessionID"]`. Platform auto-detected as `Standalone OpenCode` (or gateway-hosted `IO (OpenCode)`).
+- **OpenAI Codex (Desktop App, Standalone CLI, and gateway-hosted):** MCP `_meta` (`x-codex-turn-metadata.thread_id` / `threadId` / `openai/threadId`). Platform auto-detected as `Codex Desktop` (`codex-app-tools` bridge), `Codex CLI` (`codex queue --resume`), or gateway-hosted `IO (Codex)`.
 
 ## Quick Start for Standing Project Managers
 

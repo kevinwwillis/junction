@@ -1,7 +1,15 @@
 import { sendIoGatewayNotify } from './io-gateway-client.mjs';
 import { sendOpenCodeSynthetic } from './opencode-client.mjs';
+import { sendCodexCliQueue } from './codex-cli-client.mjs';
 
-const PUSH_ROUTES = ['push-io-or-opencode', 'push-io-claude', 'push-io-or-claude-socket', 'push-io-antigravity'];
+const PUSH_ROUTES = [
+  'push-io-or-opencode',
+  'push-io-claude',
+  'push-io-or-claude-socket',
+  'push-io-antigravity',
+  'push-io-codex',
+  'push-codex-cli',
+];
 const MAX_PUSH_ATTEMPTS = 8;
 
 function backoffMs(attempt) {
@@ -9,8 +17,8 @@ function backoffMs(attempt) {
 }
 
 /**
- * Server-side push dispatcher for IO Gateway (Antigravity, Claude, and
- * OpenCode lanes) and standalone OpenCode sessions.
+ * Server-side push dispatcher for IO Gateway (Antigravity, Claude, Codex, and
+ * OpenCode lanes), standalone OpenCode, and standalone Codex CLI sessions.
  *
  * Claims 1 delivery at a time with a 60s lease so sequential network timeouts
  * can never outlive the lease. Lease completion conflicts (409) are handled
@@ -20,8 +28,11 @@ export class PushDispatcher {
   constructor(store, {
     ioGateways = [],
     opencodeServiceFile = null,
+    codexBin = null,
+    codexHome = null,
     ioNotify = sendIoGatewayNotify,
     opencodeSend = sendOpenCodeSynthetic,
+    codexCliSend = sendCodexCliQueue,
     pollIntervalMs = 2000,
     maxAttempts = MAX_PUSH_ATTEMPTS,
     log = () => {},
@@ -29,8 +40,11 @@ export class PushDispatcher {
     this.store = store;
     this.ioGateways = ioGateways;
     this.opencodeServiceFile = opencodeServiceFile;
+    this.codexBin = codexBin;
+    this.codexHome = codexHome;
     this.ioNotify = ioNotify;
     this.opencodeSend = opencodeSend;
+    this.codexCliSend = codexCliSend;
     this.pollIntervalMs = pollIntervalMs;
     this.maxAttempts = maxAttempts;
     this.log = log;
@@ -144,6 +158,68 @@ export class PushDispatcher {
   async #dispatchOne(envelope) {
     const nextAttempt = envelope.attempt + 1;
     try {
+      if (envelope.routeKind === 'push-io-codex') {
+        const ioRes = this.ioGateways.length > 0
+          ? await this.#tryIoGateways('codex', envelope)
+          : { outcome: 'not_found' };
+        if (ioRes.outcome === 'delivered') {
+          this.store.updateSessionRouteMeta?.(envelope.recipientSessionKey, {
+            platform: 'IO (Codex)',
+            metaPatch: { ioGateway: true, codexApp: false },
+          });
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'delivered',
+            evidence: ioRes.evidence,
+            incrementAttempt: true,
+          });
+          return;
+        }
+        if (ioRes.outcome === 'not_found') {
+          // Never fall back behind IO's back onto standalone Codex CLI; fail cleanly.
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'failed',
+            error: this.ioGateways.length > 0
+              ? 'IO gateway returned 404 for Codex thread'
+              : 'No IO gateway configured for IO Codex delivery',
+            incrementAttempt: true,
+          });
+          return;
+        }
+        this.#retryOrFail(envelope, nextAttempt, ioRes.reason);
+        return;
+      }
+
+      if (envelope.routeKind === 'push-codex-cli') {
+        const cliRes = await this.codexCliSend({
+          threadId: envelope.nativeId,
+          text: envelope.wakeText,
+          codexBin: this.codexBin,
+          codexHome: this.codexHome,
+        });
+        if (cliRes.status === 'delivered') {
+          this.store.updateSessionRouteMeta?.(envelope.recipientSessionKey, {
+            platform: 'Codex CLI',
+            metaPatch: { ioGateway: false, codexApp: false },
+          });
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'delivered',
+            evidence: cliRes.evidence,
+            incrementAttempt: true,
+          });
+          return;
+        }
+        if (cliRes.status === 'failed') {
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'failed',
+            error: cliRes.reason,
+            incrementAttempt: true,
+          });
+          return;
+        }
+        this.#retryOrFail(envelope, nextAttempt, cliRes.reason);
+        return;
+      }
+
       if (envelope.routeKind === 'push-io-antigravity') {
         const ioRes = this.ioGateways.length > 0
           ? await this.#tryIoGateways('antigravity', envelope)

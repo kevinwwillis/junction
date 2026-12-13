@@ -78,6 +78,12 @@ function parseConfigObject(raw, configPath, fallbackStateDir, allowEnvOverrides)
   const opencodeServiceFile = (allowEnvOverrides && process.env.JUNCTION_OPENCODE_SERVICE_FILE)
     || raw.opencodeServiceFile
     || null;
+  const codexBin = (allowEnvOverrides && process.env.JUNCTION_CODEX_BIN)
+    || raw.codexBin
+    || null;
+  const codexHome = (allowEnvOverrides && process.env.JUNCTION_CODEX_HOME)
+    || raw.codexHome
+    || null;
 
   return {
     configPath,
@@ -89,6 +95,8 @@ function parseConfigObject(raw, configPath, fallbackStateDir, allowEnvOverrides)
     dbPath,
     ioGateways,
     opencodeServiceFile,
+    codexBin,
+    codexHome,
   };
 }
 
@@ -141,6 +149,8 @@ export function initConfig(configPath = defaultConfigPath(), overrides = {}) {
     ...(existing.ioGatewayUrl ? { ioGatewayUrl: existing.ioGatewayUrl } : {}),
     ...(existing.ioGatewayTokenFile ? { ioGatewayTokenFile: existing.ioGatewayTokenFile } : {}),
     ...(existing.opencodeServiceFile ? { opencodeServiceFile: existing.opencodeServiceFile } : {}),
+    ...(existing.codexBin ? { codexBin: existing.codexBin } : {}),
+    ...(existing.codexHome ? { codexHome: existing.codexHome } : {}),
     ...overrides,
   };
   writeFileSync(configPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });

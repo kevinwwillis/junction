@@ -24,6 +24,8 @@ const server = createJunctionHttpServer(store, { token: cfg.token, log });
 const dispatcher = new PushDispatcher(store, {
   ioGateways: cfg.ioGateways,
   opencodeServiceFile: cfg.opencodeServiceFile,
+  codexBin: cfg.codexBin,
+  codexHome: cfg.codexHome,
   log,
 });
 const livenessMonitor = new LivenessMonitor(store, {

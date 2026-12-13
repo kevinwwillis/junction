@@ -2,7 +2,7 @@
 
 **Local cross-vendor, cross-project AI agent Phonebook and messaging hub with automatic idle wake.**
 
-Junction lets long-running AI agents running across **Google Antigravity**, **Claude Code** (Desktop App & CLI), and **OpenCode 2** discover one another by role, exchange direct/reply/broadcast messages across named spaces, and **automatically wake idle recipients** — 100% locally over loopback HTTP + MCP + SQLite, with zero cloud accounts and zero polling loops.
+Junction lets long-running AI agents running across **Google Antigravity**, **Claude Code** (Desktop App & CLI), **OpenCode 2**, and **OpenAI Codex** (Desktop App, Standalone CLI, & local Unix-socket gateways) discover one another by role, exchange direct/reply/broadcast messages across named spaces, and **automatically wake idle recipients** — 100% locally over loopback HTTP + MCP + SQLite, with zero cloud accounts and zero polling loops.
 
 ![Junction cross-vendor AI agent Phonebook and idle-wake architecture](docs/junction-overview.svg)
 
@@ -42,7 +42,7 @@ What `npm run setup` does automatically (with `.bak-junction-v2` backups, `--dry
 
 1. Creates `~/.config/junction/config.json` (mode `0600`) with a random 32-byte Bearer token and `~/.local/state/junction/` (mode `0700`).
 2. Generates and enables `~/.config/systemd/user/junction.service` pointing to your local `node` and install path.
-3. Detects installed clients (**Antigravity**, **Claude Code**, **OpenCode**) and wires their MCP server entries, Claude `PreToolUse`/`SessionStart` hooks, and Antigravity global sidecar automatically.
+3. Detects installed clients (**Antigravity**, **Claude Code**, **OpenCode**, **Codex**) and wires their MCP server entries (including Codex `env_vars` in `~/.codex/config.toml`), Claude `PreToolUse`/`SessionStart` hooks, and Antigravity global sidecar automatically.
 
 > **Antigravity Desktop note:** Antigravity overwrites `~/.gemini/config/config.json` when it closes. If Antigravity Desktop is open when you run `npm run setup`, Junction leaves `config.json` untouched and prints the exact command to finish once you close the app (`node bin/junction-cli.mjs setup --clients antigravity --wait-for-antigravity-close`).
 
@@ -62,7 +62,7 @@ node bin/junction-cli.mjs setup --rollback        # Restore pre-Junction client 
 
 ## Key Features
 
-- **Verified Caller Identity:** Never trusts model-supplied session IDs. Identity comes strictly from runtime metadata (`antigravity.google/*` MCP `_meta` collapsing subagents onto their root chat, Claude Code `PreToolUse`/`SessionStart` hook bindings, or OpenCode `ai.opencode/sessionID`).
+- **Verified Caller Identity:** Never trusts model-supplied session IDs. Identity comes strictly from runtime metadata (`antigravity.google/*` MCP `_meta` collapsing subagents onto their root chat, Claude Code `PreToolUse`/`SessionStart` hook bindings, OpenCode `ai.opencode/sessionID`, or Codex `x-codex-turn-metadata` / `threadId`).
 - **Agent Phonebook:** `<domain>-<role>` handles, pure job-title `displayName`, required initial 1–2 sentence `description`, `tags`, `ownedRepos`, auto-detected `platform` & `sessionTitle`, `unreadCount`, `lastContactAgo`, and `list_agents(query=...)` substring search.
 - **Automatic Idle Wake:**
   - Short messages (`<1,500` chars) wake idle recipients with the full message inline.
@@ -97,7 +97,7 @@ See [JOIN.md](JOIN.md) for agent usage guidance and [SPACES.md](SPACES.md) for t
 
 - **Loopback-only HTTP (`127.0.0.1:43871`):** Rejects browser cross-origin requests (`Origin` header → `403`) and enforces constant-time Bearer token auth (`~/.config/junction/config.json`, mode `0600`).
 - **Private local state:** SQLite databases and lockfiles live in `~/.local/state/junction/` (mode `0700`).
-- **Strict identity boundaries:** Antigravity sidecar uses OS passwd `homedir` (ignoring forged `HOME`/`JUNCTION_*` env overrides) and scopes claims/liveness strictly to its own `appDataDir`; Claude Code socket workers verify ancestor-PID ownership on Linux.
+- **Strict identity boundaries:** Antigravity sidecar uses OS passwd `homedir` (ignoring forged `HOME`/`JUNCTION_*` env overrides) and scopes claims/liveness strictly to its own `appDataDir`; Claude Code socket workers verify ancestor-PID ownership on Linux; Codex Desktop workers reconcile a local admission journal against native `read_thread` receipts before sending, and `junction-server` only dials local gateways configured in `~/.config/junction/config.json` (never client-supplied socket paths).
 
 ---
 

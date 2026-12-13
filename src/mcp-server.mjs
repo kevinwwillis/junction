@@ -3,10 +3,10 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { JunctionError } from './errors.mjs';
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const JUNCTION_V2_INSTRUCTIONS = [
-  'Junction is a local cross-vendor, cross-project agent Phonebook and messaging hub (Antigravity, Claude Code, OpenCode) with automatic idle wake.',
+  'Junction is a local cross-vendor, cross-project agent Phonebook and messaging hub (Antigravity, Claude Code, OpenCode, Codex) with automatic idle wake.',
   'Standing project/topic managers register once with `register` using a `<domain>-<role>` handle (not a bare repo name), a pure job-title `displayName` (no vendor suffix; `platform` is auto-detected), `ownedRepos`, `tags`, and a 1-2 sentence `description` ("Manages <scope>. Contact me for <requests>.").',
   'Subagents and throwaway chats do not register.',
   'Use `list_agents` (with optional `query`) to discover peers; `send_message` wakes idle recipients automatically (full text inline <1,500 chars; doorbell + `read_messages` >=1,500 chars up to 64 KB); call `ack_message` after reading and never poll `read_receipt` in a loop.',
@@ -181,11 +181,61 @@ export function isIoGatewayEnv(env = process.env) {
   );
 }
 
+function extractCodexThreadId(meta) {
+  const candidates = [];
+  for (const key of ['openai/threadId', 'openai/thread_id', 'codexThreadId', 'codex_thread_id', 'threadId', 'thread_id']) {
+    if (Object.prototype.hasOwnProperty.call(meta, key)) {
+      candidates.push(meta[key]);
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(meta, 'x-codex-turn-metadata')) {
+    let decoded = meta['x-codex-turn-metadata'];
+    if (typeof decoded === 'string') {
+      try {
+        decoded = JSON.parse(decoded);
+      } catch {
+        throw new JunctionError('INVALID_CALLER', 'Invalid Codex x-codex-turn-metadata JSON', 400);
+      }
+    }
+    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+      throw new JunctionError('INVALID_CALLER', 'Invalid Codex x-codex-turn-metadata object', 400);
+    }
+    if (Object.prototype.hasOwnProperty.call(decoded, 'thread_id')) {
+      candidates.push(decoded.thread_id);
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(meta, 'thread')) {
+    const nested = meta.thread;
+    if (!nested || typeof nested !== 'object' || Array.isArray(nested)) {
+      throw new JunctionError('INVALID_CALLER', 'Invalid Codex thread metadata object', 400);
+    }
+    if (Object.prototype.hasOwnProperty.call(nested, 'id')) {
+      candidates.push(nested.id);
+    }
+  }
+  if (candidates.length === 0) return null;
+  const normalized = [];
+  for (const value of candidates) {
+    if (typeof value !== 'string' || !UUID_RE.test(value.trim())) {
+      throw new JunctionError('INVALID_CALLER', 'Invalid Codex thread ID in MCP metadata', 400);
+    }
+    normalized.push(value.trim().toLowerCase());
+  }
+  const unique = new Set(normalized);
+  if (unique.size !== 1) {
+    throw new JunctionError('INVALID_CALLER', 'Conflicting Codex thread IDs in MCP metadata', 400);
+  }
+  return normalized[0];
+}
+
 /**
  * Extract verified caller identity from MCP request `_meta` (and Claude hook DB).
  * Never trusts model-supplied arguments for identity.
  */
-export function resolveCallerIdentity(meta = {}, { claudeBindings = null, getClaudeBindings = null, env = process.env } = {}) {
+export function resolveCallerIdentity(
+  meta = {},
+  { claudeBindings = null, getClaudeBindings = null, env = process.env, codexAppAvailable = null } = {}
+) {
   const m = meta && typeof meta === 'object' ? meta : {};
 
   // 1. Google Antigravity: requires conversation_id, root_conversation_id, artifacts_dir.
@@ -255,6 +305,39 @@ export function resolveCallerIdentity(meta = {}, { claudeBindings = null, getCla
     };
   }
 
+  // 4. OpenAI Codex (IO Codex, Codex Desktop app, or Standalone Codex CLI):
+  // verifies executor-injected thread ID metadata (x-codex-turn-metadata / threadId / openai/threadId).
+  const codexThreadId = extractCodexThreadId(m);
+  if (codexThreadId) {
+    const ioGateway = isIoGatewayEnv(env);
+    const rawPipe = typeof env?.CODEX_APP_TOOLS_PIPE_PATH === 'string' ? env.CODEX_APP_TOOLS_PIPE_PATH.trim() : '';
+    const callerHostId = typeof env?.CODEX_APP_TOOLS_CALLER_HOST_ID === 'string' && env.CODEX_APP_TOOLS_CALLER_HOST_ID.trim()
+      ? env.CODEX_APP_TOOLS_CALLER_HOST_ID.trim()
+      : 'local';
+    if (!ioGateway && rawPipe && callerHostId !== 'local') {
+      throw new JunctionError(
+        'UNSUPPORTED_CALLER',
+        `Remote Codex Desktop host "${callerHostId}" is not supported by local Junction`,
+        400
+      );
+    }
+    const codexApp = !ioGateway && Boolean(rawPipe) && (codexAppAvailable === null ? true : Boolean(codexAppAvailable));
+    const ioTitle = ioGateway
+      && typeof env?.IO_GATEWAY_SESSION_TITLE === 'string'
+      && env.IO_GATEWAY_SESSION_TITLE.trim()
+      ? env.IO_GATEWAY_SESSION_TITLE.trim().slice(0, 200)
+      : null;
+    return {
+      vendor: 'codex',
+      nativeId: codexThreadId,
+      meta: {
+        ioGateway,
+        codexApp,
+        ...(ioTitle ? { sessionTitle: ioTitle } : {}),
+      },
+    };
+  }
+
   // Optional explicit testing override only when JUNCTION_TEST_CALLER is set (never enabled in prod).
   if (env.JUNCTION_TEST_CALLER) {
     const parsed = JSON.parse(env.JUNCTION_TEST_CALLER);
@@ -265,7 +348,7 @@ export function resolveCallerIdentity(meta = {}, { claudeBindings = null, getCla
 
   throw new JunctionError(
     'UNVERIFIED_CALLER',
-    'Could not determine verified caller identity from MCP request metadata (expected Antigravity, OpenCode, or Claude Code metadata).',
+    'Could not determine verified caller identity from MCP request metadata (expected Antigravity, OpenCode, Claude Code, or Codex metadata).',
     403
   );
 }
@@ -299,6 +382,7 @@ export function createJunctionMcpServer({
   token,
   claudeBindings = null,
   getClaudeBindings = null,
+  codexAppAvailable = null,
   fetchImpl = fetch,
   env = process.env,
 }) {
@@ -316,7 +400,7 @@ export function createJunctionMcpServer({
     const args = request.params.arguments ?? {};
     const requestMeta = request.params._meta ?? extra?._meta ?? {};
     try {
-      const caller = resolveCallerIdentity(requestMeta, { claudeBindings, getClaudeBindings, env });
+      const caller = resolveCallerIdentity(requestMeta, { claudeBindings, getClaudeBindings, codexAppAvailable, env });
       const result = await callJunctionRpc({
         url: junctionUrl,
         token,

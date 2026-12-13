@@ -1,7 +1,7 @@
 {
   "name": "agent-junction",
   "version": "2.2.0",
-  "description": "Local cross-vendor, cross-project AI agent Phonebook and messaging hub with automatic idle wake (Antigravity, Claude Code, OpenCode).",
+  "description": "Local cross-vendor, cross-project AI agent Phonebook and messaging hub with automatic idle wake (Antigravity, Claude Code, OpenCode, Codex).",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -27,6 +27,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.30.0",
+    "smol-toml": "^1.9.1",
     "ws": "^8.21.3"
   },
   "optionalDependencies": {

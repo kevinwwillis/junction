@@ -5,6 +5,7 @@ import { loadConfig } from '../src/config.mjs';
 import { createJunctionMcpServer, isIoGatewayEnv } from '../src/mcp-server.mjs';
 import { ClaudeBindingStore, defaultClaudeBindingsPath, processAncestry } from '../src/claude-bindings.mjs';
 import { ClaudeSocketWorker } from '../src/claude-worker.mjs';
+import { CodexAppWorker, resolveCodexAppBridge } from '../src/codex-app-worker.mjs';
 import { AntigravityLocalStore, antigravityStateDir, findAntigravityEnginePid } from '../src/antigravity-relay.mjs';
 import { isClaudeProcessInfo } from '../src/liveness-monitor.mjs';
 
@@ -49,6 +50,28 @@ function hasClaudeAncestor() {
 
 let claudeBindings = null;
 let claudeWorker = null;
+let codexAppWorker = null;
+let codexBridge = null;
+
+// When spawned inside OpenAI's Codex Desktop app (/usr/bin/chatgpt), start a
+// standby/failover lockfile-guarded CodexAppWorker per live CODEX_APP_TOOLS_PIPE_PATH socket.
+if (!agyEngine && !ioHostedEnv) {
+  codexBridge = resolveCodexAppBridge(process.env);
+  if (codexBridge) {
+    try {
+      codexAppWorker = new CodexAppWorker({
+        junctionUrl: cfg.url,
+        token: cfg.token,
+        bridge: codexBridge,
+        stateDir: cfg.stateDir,
+      });
+      codexAppWorker.start();
+    } catch (err) {
+      console.error(`junction-mcp: failed to start CodexAppWorker: ${err.message}`);
+      codexAppWorker = null;
+    }
+  }
+}
 
 function ensureClaudeSupport() {
   if (claudeBindings) return claudeBindings;
@@ -70,7 +93,7 @@ function ensureClaudeSupport() {
 
 // Eagerly start Claude socket delivery when spawned by Claude Code (so idle wakes work even before the
 // first tool call); also lazily initialize on first `_meta['claudecode/toolUseId']` if env was scrubbed.
-const likelyClaude = !agyEngine && (
+const likelyClaude = !agyEngine && !codexAppWorker && !process.env.CODEX_APP_TOOLS_PIPE_PATH && (
   Boolean(
     process.env.CLAUDE_CODE_MESSAGING_SOCKET
     || process.env.CLAUDE_CODE_HOST_SESSION_ID
@@ -89,6 +112,7 @@ const server = createJunctionMcpServer({
   junctionUrl: cfg.url,
   token: cfg.token,
   getClaudeBindings: ensureClaudeSupport,
+  codexAppAvailable: Boolean(codexBridge && codexAppWorker),
 });
 
 const transport = new StdioServerTransport();
@@ -96,6 +120,7 @@ await server.connect(transport);
 
 const cleanup = () => {
   claudeWorker?.stop();
+  codexAppWorker?.stop();
   try { claudeBindings?.close(); } catch { /* ignore */ }
 };
 process.on('SIGINT', () => { cleanup(); process.exit(0); });

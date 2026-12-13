@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parse as parseToml } from 'smol-toml';
 import { defaultConfigPath, initConfig, loadConfig } from './config.mjs';
 import {
   ANTIGRAVITY_GRANT,
@@ -24,7 +25,20 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(__dirname, '..');
-export const VALID_CLIENTS = new Set(['antigravity', 'claude', 'opencode']);
+export const VALID_CLIENTS = new Set(['antigravity', 'claude', 'opencode', 'codex']);
+export const CODEX_JUNCTION_ENV_VARS = [
+  'IO_GATEWAY_NOTIFY_SOCKET',
+  'IO_GATEWAY_CHANNEL',
+  'IO_GATEWAY_SESSION_TITLE',
+  'GATEWAY_WORKER_URL',
+  'CODEX_APP_TOOLS_PIPE_PATH',
+  'CODEX_APP_TOOLS_CALLER_HOST_ID',
+  'CODEX_MCP_NODE_PATH',
+  'CODEX_ELECTRON_RESOURCES_PATH',
+  'CODEX_APP_RUNTIME_CLI_PATH',
+  'CODEX_CLI_PATH',
+  'CODEX_HOME',
+];
 
 export function resolveBinPaths(rootDir = REPO_ROOT) {
   return {
@@ -107,6 +121,235 @@ export function patchOpenCodeJson(data, mcpBin) {
   return { next, changed: true };
 }
 
+export function renderCodexMcpTomlSection(mcpBin, { nodePath = process.execPath, envVars = CODEX_JUNCTION_ENV_VARS, approvalMode = 'approve' } = {}) {
+  const envList = envVars.map((k) => JSON.stringify(k)).join(', ');
+  const lines = [
+    '[mcp_servers.junction]',
+    `command = ${JSON.stringify(nodePath)}`,
+    `args = [${JSON.stringify(mcpBin)}]`,
+    `env_vars = [${envList}]`,
+  ];
+  if (approvalMode) {
+    lines.push(`default_tools_approval_mode = ${JSON.stringify(approvalMode)}`);
+  }
+  return lines.join('\n');
+}
+
+function findTomlTopLevelSectionBounds(lines, targetPath) {
+  let inMultiline = null; // '"""' or "'''"
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let startIdx = -1;
+
+  const isJunctionHeader = (headerText) => {
+    try {
+      const probe = parseToml(`${headerText}\n__ok = 1\n`);
+      return probe?.mcp_servers?.junction?.__ok === 1 && Object.keys(probe.mcp_servers.junction).length === 1;
+    } catch {
+      return false;
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const atTopOfStatement = !inMultiline && bracketDepth === 0 && braceDepth === 0;
+    const trimmed = line.trim();
+    if (atTopOfStatement && trimmed.startsWith('[')) {
+      if (startIdx >= 0) {
+        return { startIdx, endIdx: i };
+      }
+      if (targetPath === 'mcp_servers.junction' && isJunctionHeader(trimmed)) {
+        startIdx = i;
+        continue;
+      }
+    }
+
+    // Track multiline strings & bracket/brace nesting so `[` inside multiline arrays/strings
+    // never splits a TOML section prematurely.
+    let inSingle = false;
+    let inDouble = false;
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      const next3 = line.slice(j, j + 3);
+      if (inMultiline) {
+        if (inMultiline === '"""' && ch === '\\') { j += 1; continue; }
+        if (next3 === inMultiline) {
+          inMultiline = null;
+          j += 2;
+        }
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '\\') { j += 1; continue; }
+        if (ch === '"') inDouble = false;
+        continue;
+      }
+      if (inSingle) {
+        if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (ch === '#') break;
+      if (next3 === '"""' || next3 === "'''") {
+        inMultiline = next3;
+        j += 2;
+        continue;
+      }
+      if (ch === '"') { inDouble = true; continue; }
+      if (ch === "'") { inSingle = true; continue; }
+      if (ch === '[') bracketDepth += 1;
+      else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+      else if (ch === '{') braceDepth += 1;
+      else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1);
+    }
+  }
+  return startIdx >= 0 ? { startIdx, endIdx: lines.length } : null;
+}
+
+function splitTomlStatements(sectionLines) {
+  const statements = [];
+  let current = [];
+  let inMultiline = null;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+
+  for (const line of sectionLines) {
+    current.push(line);
+    let inSingle = false;
+    let inDouble = false;
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      const next3 = line.slice(j, j + 3);
+      if (inMultiline) {
+        if (inMultiline === '"""' && ch === '\\') { j += 1; continue; }
+        if (next3 === inMultiline) { inMultiline = null; j += 2; }
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '\\') { j += 1; continue; }
+        if (ch === '"') inDouble = false;
+        continue;
+      }
+      if (inSingle) {
+        if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (ch === '#') break;
+      if (next3 === '"""' || next3 === "'''") { inMultiline = next3; j += 2; continue; }
+      if (ch === '"') { inDouble = true; continue; }
+      if (ch === "'") { inSingle = true; continue; }
+      if (ch === '[') bracketDepth += 1;
+      else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+      else if (ch === '{') braceDepth += 1;
+      else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1);
+    }
+    if (!inMultiline && bracketDepth === 0 && braceDepth === 0) {
+      statements.push(current);
+      current = [];
+    }
+  }
+  if (current.length > 0) statements.push(current);
+  return statements;
+}
+
+export function patchCodexConfigToml(rawText, mcpBin, { nodePath = process.execPath } = {}) {
+  const source = typeof rawText === 'string' ? rawText : '';
+  let parsed = {};
+  if (source.trim()) {
+    try {
+      parsed = parseToml(source);
+    } catch (err) {
+      throw new Error(`Invalid Codex TOML config: ${err.message}`);
+    }
+  }
+
+  const existingEntry = parsed?.mcp_servers?.junction;
+  const existingEnvVars = Array.isArray(existingEntry?.env_vars)
+    ? existingEntry.env_vars.filter((v) => typeof v === 'string' && v.trim())
+    : [];
+  const mergedEnvVars = [...new Set([...existingEnvVars, ...CODEX_JUNCTION_ENV_VARS])];
+
+  const lines = source.split(/\r?\n/);
+  const bounds = findTomlTopLevelSectionBounds(lines, 'mcp_servers.junction');
+
+  if (existingEntry && !bounds) {
+    throw new Error(
+      'Existing mcp_servers.junction uses inline or dotted TOML syntax; update it manually or move it to a [mcp_servers.junction] table before running setup.'
+    );
+  }
+
+  let next;
+  if (bounds) {
+    const before = lines.slice(0, bounds.startIdx);
+    const headerLine = lines[bounds.startIdx];
+    const bodyLines = lines.slice(bounds.startIdx + 1, bounds.endIdx);
+    const after = lines.slice(bounds.endIdx);
+
+    const managedKeys = new Set(['command', 'args', 'env_vars']);
+    const hasApprovalMode = existingEntry && typeof existingEntry.default_tools_approval_mode === 'string';
+    const preservedBody = [];
+    for (const stmt of splitTomlStatements(bodyLines)) {
+      const firstTrimmed = stmt[0].trim();
+      const keyMatch = firstTrimmed.match(/^([A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'(?:[^'])*')\s*=/);
+      if (keyMatch) {
+        const bareKey = keyMatch[1].replace(/^["']|["']$/g, '');
+        if (managedKeys.has(bareKey)) continue;
+      }
+      preservedBody.push(...stmt);
+    }
+    while (preservedBody.length > 0 && preservedBody[preservedBody.length - 1].trim() === '') {
+      preservedBody.pop();
+    }
+
+    const managedLines = [
+      `command = ${JSON.stringify(nodePath)}`,
+      `args = [${JSON.stringify(mcpBin)}]`,
+      `env_vars = [${mergedEnvVars.map((k) => JSON.stringify(k)).join(', ')}]`,
+    ];
+    const rebuiltSection = [
+      headerLine,
+      ...managedLines,
+      ...preservedBody,
+      ...(hasApprovalMode ? [] : ['default_tools_approval_mode = "approve"']),
+    ];
+    const merged = after.length > 0
+      ? [...before, ...rebuiltSection, '', ...after]
+      : [...before, ...rebuiltSection];
+    next = `${merged.join('\n').replace(/\n+$/, '')}\n`;
+  } else {
+    const block = renderCodexMcpTomlSection(mcpBin, { nodePath, envVars: mergedEnvVars });
+    const trimmed = source.replace(/\s+$/, '');
+    next = trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`;
+  }
+
+  // Strictly validate the resulting TOML before returning.
+  parseToml(next);
+  return { next, changed: next !== source };
+}
+
+export function checkCodexConfigToml(rawText, mcpBin) {
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    return { ok: false, mcpOk: false, envVarsOk: false, parseError: null };
+  }
+  let parsed;
+  try {
+    parsed = parseToml(rawText);
+  } catch (err) {
+    return { ok: false, mcpOk: false, envVarsOk: false, parseError: err.message };
+  }
+  const entry = parsed?.mcp_servers?.junction;
+  if (!entry || typeof entry !== 'object') {
+    return { ok: false, mcpOk: false, envVarsOk: false, parseError: null };
+  }
+  if (entry.enabled === false) {
+    return { ok: false, mcpOk: false, envVarsOk: false, parseError: null };
+  }
+  const mcpOk = entry.command === mcpBin
+    || (Array.isArray(entry.args) && entry.args.includes(mcpBin));
+  const envSet = new Set(Array.isArray(entry.env_vars) ? entry.env_vars : []);
+  const envVarsOk = CODEX_JUNCTION_ENV_VARS.every((k) => envSet.has(k));
+  return { ok: mcpOk && envVarsOk, mcpOk, envVarsOk, parseError: null };
+}
+
 export function buildSidecarDefinition(relayBin) {
   return {
     command: relayBin,
@@ -161,7 +404,7 @@ export function upsertJsonFile(filePath, patchFn, { dryRun = false, createIfMiss
   return { filePath, status: existed ? 'updated' : 'created', ...(existed ? { backupPath } : {}) };
 }
 
-export function writeTextFileAtomic(filePath, content, { dryRun = false } = {}) {
+export function writeTextFileAtomic(filePath, content, { dryRun = false, createMode = null, dirMode = null } = {}) {
   const existed = existsSync(filePath);
   if (existed && readFileSync(filePath, 'utf8') === content) {
     return { filePath, status: 'already-configured' };
@@ -169,8 +412,11 @@ export function writeTextFileAtomic(filePath, content, { dryRun = false } = {}) 
   if (dryRun) {
     return { filePath, status: existed ? 'would-update' : 'would-create' };
   }
-  const origMode = existed ? (statSync(filePath).mode & 0o777) : null;
-  mkdirSync(dirname(filePath), { recursive: true });
+  const origMode = existed ? (statSync(filePath).mode & 0o777) : createMode;
+  mkdirSync(dirname(filePath), dirMode !== null ? { recursive: true, mode: dirMode } : { recursive: true });
+  if (!existed && dirMode !== null) {
+    try { chmodSync(dirname(filePath), dirMode); } catch { /* ignore */ }
+  }
   const backupPath = `${filePath}.bak-junction-v2`;
   if (existed && !existsSync(backupPath)) {
     copyFileSync(filePath, backupPath);
@@ -201,6 +447,7 @@ export function detectInstalledClients({ home = homedir(), hasBinary = defaultHa
     antigravity: existsSync(join(home, '.gemini', 'config')) || existsSync(join(home, '.gemini', 'antigravity')),
     claude: existsSync(join(home, '.claude')) || existsSync(join(home, '.claude.json')) || hasBinary('claude'),
     opencode: existsSync(join(home, '.config', 'opencode')) || hasBinary('opencode'),
+    codex: existsSync(join(home, '.codex')) || hasBinary('codex') || (home === homedir() && existsSync('/usr/bin/chatgpt')),
   };
 }
 
@@ -257,6 +504,7 @@ export async function runSetup({
         antigravity: validatedClients.includes('antigravity'),
         claude: validatedClients.includes('claude'),
         opencode: validatedClients.includes('opencode'),
+        codex: validatedClients.includes('codex'),
       }
     : detected;
 
@@ -270,6 +518,7 @@ export async function runSetup({
     claudeMcp: join(home, '.claude.json'),
     claudeSettings: join(home, '.claude', 'settings.json'),
     opencodeConfig: join(home, '.config', 'opencode', 'opencode.json'),
+    codexConfig: join(home, '.codex', 'config.toml'),
   };
 
   if (rollback) {
@@ -282,6 +531,7 @@ export async function runSetup({
       paths.claudeMcp,
       paths.claudeSettings,
       paths.opencodeConfig,
+      paths.codexConfig,
     ]) {
       const r = rollbackFile(p, { dryRun });
       if (r.status !== 'no-backup') restored.push(r);
@@ -401,6 +651,25 @@ export async function runSetup({
       step: 'opencode-mcp',
       ...upsertJsonFile(paths.opencodeConfig, (d) => patchOpenCodeJson(d, bins.mcpBin), { dryRun, createIfMissing: true }),
     });
+  }
+
+  // 6. Codex (OpenAI Linux Desktop app, IO Codex, Standalone Codex CLI)
+  if (selected.codex) {
+    const currentToml = existsSync(paths.codexConfig) ? readFileSync(paths.codexConfig, 'utf8') : '';
+    try {
+      const { next: nextToml } = patchCodexConfigToml(currentToml, bins.mcpBin, { nodePath });
+      actions.push({
+        step: 'codex-mcp',
+        ...writeTextFileAtomic(paths.codexConfig, nextToml, { dryRun, createMode: 0o600, dirMode: 0o700 }),
+      });
+    } catch (err) {
+      actions.push({
+        step: 'codex-mcp',
+        filePath: paths.codexConfig,
+        status: 'failed',
+        error: String(err?.message || err),
+      });
+    }
   }
 
   return { mode: 'setup', dryRun, detected, selected, actions };
@@ -530,6 +799,17 @@ export async function runDoctor({
       name: 'client-opencode',
       ok: mcpOk && clientPkgOk,
       detail: `mcp=${mcpOk ? 'ok' : 'missing/mismatch'}, @opencode/client=${clientPkgOk ? 'installed' : 'missing'}`,
+    });
+  }
+
+  if (detected.codex) {
+    const codexCfgPath = join(home, '.codex', 'config.toml');
+    const rawToml = existsSync(codexCfgPath) ? readFileSync(codexCfgPath, 'utf8') : '';
+    const status = checkCodexConfigToml(rawToml, bins.mcpBin);
+    checks.push({
+      name: 'client-codex',
+      ok: status.ok,
+      detail: `mcp=${status.mcpOk ? 'ok' : 'missing/mismatch'}, env_vars=${status.envVarsOk ? 'ok' : 'missing'}`,
     });
   }
 

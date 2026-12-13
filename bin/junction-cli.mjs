@@ -2,7 +2,7 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initConfig, loadConfig } from '../src/config.mjs';
-import { runDoctor, runSetup, validateClientList } from '../src/setup.mjs';
+import { renderCodexMcpTomlSection, runDoctor, runSetup, validateClientList } from '../src/setup.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
@@ -17,7 +17,7 @@ const USAGE = [
   '    --dry-run                   Preview changes without writing files or touching systemd',
   '    --rollback                  Restore pre-Junction .bak-junction-v2 config backups',
   '    --no-service                Skip systemd --user unit installation/start',
-  '    --clients <list>            Comma-separated clients: antigravity,claude,opencode',
+  '    --clients <list>            Comma-separated clients: antigravity,claude,opencode,codex',
   '    --wait-for-antigravity-close Wait until Antigravity Desktop exits before patching config.json',
   '    --force                     Patch Antigravity config.json even if the app appears running',
   '  doctor [--json]             Verify Node 24+, config, executable bits, live server, and clients',
@@ -55,7 +55,7 @@ function parseSetupArgs(args) {
     } else if (arg === '--clients') {
       const val = args[++i];
       if (!val || val.startsWith('-')) {
-        throw new Error('--clients requires a comma-separated list: antigravity,claude,opencode');
+        throw new Error('--clients requires a comma-separated list: antigravity,claude,opencode,codex');
       }
       opts.clients = validateClientList(val.split(',').map((s) => s.trim()).filter(Boolean));
     } else {
@@ -174,6 +174,7 @@ try {
       opencode_mcp_servers_entry: {
         mcp: { servers: { junction: { type: 'local', command: [mcpBin] } } },
       },
+      codex_config_toml_section: renderCodexMcpTomlSection(mcpBin),
     }, null, 2));
   } else {
     console.error(`Unknown command: ${cmd}\n\n${USAGE}`);
