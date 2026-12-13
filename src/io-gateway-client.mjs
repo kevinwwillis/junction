@@ -1,22 +1,183 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { isAbsolute, posix } from 'node:path';
 import WebSocket from 'ws';
 
-function readOptionalToken(tokenFile) {
-  if (!tokenFile || !existsSync(tokenFile)) return null;
-  const value = readFileSync(tokenFile, 'utf8').trim();
-  return value || null;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const NOTIFY_MAX_INPUT_CHARS = 4_000;
+const NOTIFY_TITLE_MAX_CHARS = 200;
+const TOKEN_INVALID_RE = /[^\x21-\x7e]/;
+const UNIX_SOCKET_PATH_INVALID_RE = /[\s\x00-\x1f\x7f:#?]/;
+const UNIX_REQ_PATH_INVALID_RE = /[\s\x00-\x1f\x7f#]/;
+
+function validateUnixSocketPath(rawPath, label = rawPath) {
+  if (typeof rawPath !== 'string') {
+    throw new Error('Unix socket path must be a string');
+  }
+  const trimmed = rawPath.trim();
+  if (
+    !trimmed
+    || trimmed !== rawPath
+    || UNIX_SOCKET_PATH_INVALID_RE.test(trimmed)
+    || !posix.isAbsolute(trimmed)
+    || trimmed.endsWith('/')
+  ) {
+    throw new Error(`Invalid Unix socket path: ${label}`);
+  }
+  const normalized = posix.normalize(trimmed);
+  if (normalized === '/' || normalized.endsWith('/')) {
+    throw new Error(`Invalid Unix socket path: ${label}`);
+  }
+  return normalized;
 }
 
 /**
- * Send a lane-generic `input/notify` notice to an IO Agent Gateway over WebSocket.
+ * Formats an absolute POSIX Unix domain socket path as a `ws+unix:` URL
+ * compatible with `ws` and local IO gateways.
+ */
+export function wsUnixUrl(socketPath) {
+  if (typeof socketPath !== 'string') {
+    throw new Error('Unix socket path must be a string');
+  }
+  const trimmed = socketPath.trim();
+  const normalized = validateUnixSocketPath(trimmed, socketPath);
+  const assembled = `ws+unix:${normalized}:/`;
+  const parsed = new URL(assembled);
+  if (parsed.hash) {
+    throw new Error(`Unix socket URL cannot contain a fragment: ${socketPath}`);
+  }
+  return assembled;
+}
+
+/**
+ * Parses and validates an IO gateway URL (`ws+unix:...`, loopback `ws://...`,
+ * or `wss://...`). Refuses non-loopback plaintext `ws://`, embedded credentials,
+ * and URL fragments.
+ */
+export function parseIoGatewayUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new Error('IO gateway URL is required');
+  }
+  const trimmed = rawUrl.trim();
+  if (/^ws\+unix:/i.test(trimmed)) {
+    let rest = trimmed.slice('ws+unix:'.length);
+    if (rest.startsWith('///')) {
+      rest = rest.slice(2);
+    } else if (rest.startsWith('//')) {
+      throw new Error(`Invalid ws+unix URL (unexpected authority): ${rawUrl}`);
+    }
+    const colonIdx = rest.indexOf(':');
+    const rawPath = colonIdx >= 0 ? rest.slice(0, colonIdx) : rest;
+    const reqPath = colonIdx >= 0 ? rest.slice(colonIdx + 1) : '/';
+    if (!reqPath || !reqPath.startsWith('/') || UNIX_REQ_PATH_INVALID_RE.test(reqPath)) {
+      throw new Error(`Invalid ws+unix request path: ${rawUrl}`);
+    }
+    const normalizedPath = validateUnixSocketPath(rawPath, rawUrl);
+    const assembled = `ws+unix:${normalizedPath}:${reqPath}`;
+    let parsedUnix;
+    try {
+      parsedUnix = new URL(assembled);
+    } catch {
+      throw new Error(`Invalid ws+unix URL: ${rawUrl}`);
+    }
+    if (parsedUnix.hash) {
+      throw new Error(`IO gateway URL cannot contain a fragment: ${rawUrl}`);
+    }
+    return {
+      url: assembled,
+      transport: 'unix',
+      socketPath: normalizedPath,
+      loopback: true,
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid IO gateway URL: ${rawUrl}`);
+  }
+
+  if (parsed.hash) {
+    throw new Error(`IO gateway URL cannot contain a fragment: ${rawUrl}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('IO gateway URL cannot contain embedded credentials');
+  }
+
+  if (parsed.protocol === 'wss:') {
+    return {
+      url: parsed.toString(),
+      transport: 'tcp',
+      loopback: LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()),
+    };
+  }
+
+  if (parsed.protocol !== 'ws:') {
+    throw new Error(`IO gateway URL must use ws+unix:, loopback ws://, or wss:// (got ${parsed.protocol})`);
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (!LOOPBACK_HOSTS.has(host)) {
+    throw new Error(`Refusing non-loopback plaintext ws:// IO gateway URL: ${parsed.hostname}`);
+  }
+
+  return {
+    url: parsed.toString(),
+    transport: 'tcp',
+    loopback: true,
+  };
+}
+
+function readTokenFileStrict(tokenFile) {
+  if (typeof tokenFile !== 'string' || !tokenFile.trim()) {
+    throw new Error('IO gateway token file path cannot be empty');
+  }
+  const trimmedPath = tokenFile.trim();
+  if (!isAbsolute(trimmedPath)) {
+    throw new Error(`IO gateway token file must be an absolute path: ${tokenFile}`);
+  }
+  let raw;
+  try {
+    raw = readFileSync(trimmedPath, 'utf8');
+  } catch (err) {
+    const code = err?.code;
+    throw new Error(`Failed to read IO gateway token file ${trimmedPath}${code ? ` (${code})` : ''}`);
+  }
+  const token = raw.trim();
+  if (!token || TOKEN_INVALID_RE.test(token)) {
+    throw new Error(`IO gateway token file ${trimmedPath} is empty or invalid`);
+  }
+  return token;
+}
+
+/**
+ * Resolves and validates an IO gateway target (`socketPath` or `url`/`gatewayUrl`)
+ * without reading tokens yet.
+ */
+export function resolveIoGatewayTarget({ gatewayUrl = null, url = null, socketPath = null } = {}) {
+  const rawUrl = url ?? gatewayUrl ?? null;
+  if (rawUrl && socketPath) {
+    throw new Error('Specify either url or socketPath for an IO gateway, not both');
+  }
+  const candidate = socketPath ? wsUnixUrl(socketPath) : rawUrl;
+  if (!candidate) {
+    throw new Error('IO gateway requires either url or socketPath');
+  }
+  return parseIoGatewayUrl(candidate);
+}
+
+/**
+ * Send a lane-generic `input/notify` notice to an IO Agent Gateway over a
+ * local Unix domain socket (`socketPath` / `ws+unix:`) or loopback WebSocket.
  *
  * Returns:
  *   { status: 'delivered', inputSeq, gatewayUrl }
  *   { status: 'not_found', gatewayUrl }     // 404: this gateway does not own (lane, nativeId)
- *   { status: 'error', reason, gatewayUrl } // transient network/protocol failure
+ *   { status: 'error', reason, gatewayUrl, authError? } // network/auth/protocol failure
  */
 export async function sendIoGatewayNotify({
-  gatewayUrl,
+  gatewayUrl = null,
+  socketPath = null,
   tokenFile = null,
   lane,
   nativeId,
@@ -26,23 +187,77 @@ export async function sendIoGatewayNotify({
   sender = 'junction',
   timeoutMs = 15_000,
 }) {
-  const token = readOptionalToken(tokenFile);
+  const fallbackUrl = gatewayUrl || socketPath || '';
+  let target;
+  try {
+    target = resolveIoGatewayTarget({ gatewayUrl, socketPath });
+  } catch (err) {
+    return {
+      status: 'error',
+      reason: err instanceof Error ? err.message : String(err),
+      gatewayUrl: fallbackUrl,
+      authError: false,
+    };
+  }
+
+  let token = null;
+  if (tokenFile !== null && tokenFile !== undefined) {
+    try {
+      token = readTokenFileStrict(tokenFile);
+    } catch (err) {
+      return {
+        status: 'error',
+        reason: err instanceof Error ? err.message : String(err),
+        gatewayUrl: target.url,
+        authError: true,
+      };
+    }
+  }
+
+  if (typeof input !== 'string' || !input || input.includes('\0')) {
+    return {
+      status: 'error',
+      reason: 'IO gateway input must be a non-empty string without NUL bytes',
+      gatewayUrl: target.url,
+      authError: false,
+    };
+  }
+
   const headers = token ? { 'x-io-gateway-token': token } : undefined;
-  const boundedInput = input.length > 4000 ? `${input.slice(0, 3980)}\n[truncated]` : input;
+  const boundedInput = input.length > NOTIFY_MAX_INPUT_CHARS
+    ? `${input.slice(0, NOTIFY_MAX_INPUT_CHARS - 20)}\n[truncated]`
+    : input;
+  const boundedTitle = typeof title === 'string' ? title.trim().slice(0, NOTIFY_TITLE_MAX_CHARS) : '';
 
   return new Promise((resolve) => {
     let settled = false;
+    let ws = null;
+    let timer = null;
     const finish = (value) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      try { ws.close(); } catch { /* ignore */ }
+      if (timer) clearTimeout(timer);
+      try { ws?.close(); } catch { /* ignore */ }
       resolve(value);
     };
 
-    const ws = new WebSocket(gatewayUrl, { headers, handshakeTimeout: timeoutMs });
-    const timer = setTimeout(() => {
-      finish({ status: 'error', reason: 'IO gateway timeout', gatewayUrl });
+    try {
+      ws = new WebSocket(target.url, {
+        ...(headers ? { headers } : {}),
+        handshakeTimeout: timeoutMs,
+      });
+    } catch (err) {
+      finish({
+        status: 'error',
+        reason: `IO gateway connect error: ${err instanceof Error ? err.message : String(err)}`,
+        gatewayUrl: target.url,
+        authError: false,
+      });
+      return;
+    }
+
+    timer = setTimeout(() => {
+      finish({ status: 'error', reason: 'IO gateway timeout', gatewayUrl: target.url, authError: false });
     }, timeoutMs);
 
     ws.on('open', () => {
@@ -56,11 +271,16 @@ export async function sendIoGatewayNotify({
             clientId,
             sender,
             input: boundedInput,
-            ...(title ? { title: title.slice(0, 200) } : {}),
+            ...(boundedTitle ? { title: boundedTitle } : {}),
           },
         }));
       } catch (err) {
-        finish({ status: 'error', reason: `IO gateway send failed: ${err.message}`, gatewayUrl });
+        finish({
+          status: 'error',
+          reason: `IO gateway send failed: ${err.message}`,
+          gatewayUrl: target.url,
+          authError: false,
+        });
       }
     });
 
@@ -71,38 +291,64 @@ export async function sendIoGatewayNotify({
       } catch {
         return;
       }
-      if (msg?.id !== 1) return;
+      if (msg?.id !== 1 && !(msg?.id === null && msg?.error)) return;
       if (msg.error) {
         if (msg.error.code === 404) {
-          finish({ status: 'not_found', gatewayUrl });
+          finish({ status: 'not_found', gatewayUrl: target.url });
         } else {
+          const isAuth = msg.error.code === 401 || msg.error.code === 403;
           finish({
             status: 'error',
-            reason: `IO gateway error ${msg.error.code ?? 'unknown'}`,
-            gatewayUrl,
+            reason: `IO gateway error ${msg.error.code ?? 'unknown'}${msg.error.message ? `: ${msg.error.message}` : ''}`,
+            gatewayUrl: target.url,
+            authError: isAuth,
           });
         }
         return;
       }
       if (typeof msg.result?.inputSeq === 'number') {
-        finish({ status: 'delivered', inputSeq: msg.result.inputSeq, gatewayUrl });
+        finish({ status: 'delivered', inputSeq: msg.result.inputSeq, gatewayUrl: target.url });
       } else {
-        finish({ status: 'error', reason: 'IO gateway reply missing inputSeq', gatewayUrl });
+        finish({
+          status: 'error',
+          reason: 'IO gateway reply missing inputSeq',
+          gatewayUrl: target.url,
+          authError: false,
+        });
       }
     });
 
     ws.on('unexpected-response', (_req, res) => {
-      finish({ status: 'error', reason: `IO gateway handshake HTTP ${res.statusCode}`, gatewayUrl });
+      const code = res.statusCode ?? 0;
+      const isAuth = code === 401 || code === 403;
+      finish({
+        status: 'error',
+        reason: `IO gateway handshake HTTP ${code}`,
+        gatewayUrl: target.url,
+        authError: isAuth,
+      });
     });
 
     ws.on('error', (err) => {
-      const detail = err?.code || err?.message || 'connection error';
-      finish({ status: 'error', reason: `IO gateway error (${detail})`, gatewayUrl });
+      const errCode = err?.code;
+      const isAuth = target.transport === 'unix' && (errCode === 'EACCES' || errCode === 'EPERM');
+      const detail = errCode || err?.message || 'connection error';
+      finish({
+        status: 'error',
+        reason: `IO gateway error (${detail})`,
+        gatewayUrl: target.url,
+        authError: isAuth,
+      });
     });
 
     ws.on('close', () => {
       if (!settled) {
-        finish({ status: 'error', reason: 'IO gateway closed before replying', gatewayUrl });
+        finish({
+          status: 'error',
+          reason: 'IO gateway closed before replying',
+          gatewayUrl: target.url,
+          authError: false,
+        });
       }
     });
   });

@@ -101,12 +101,15 @@ export class PushDispatcher {
 
   async #tryIoGateways(lane, envelope) {
     let anyUnreachable = false;
+    let anyAuthError = false;
     let lastError = null;
+    let lastAuthError = null;
     for (const gw of this.ioGateways) {
-      if (!gw?.url) continue;
+      if (!gw || (!gw.url && !gw.socketPath)) continue;
       const res = await this.ioNotify({
-        gatewayUrl: gw.url,
-        tokenFile: gw.tokenFile || null,
+        gatewayUrl: gw.url ?? null,
+        socketPath: gw.socketPath ?? null,
+        tokenFile: gw.tokenFile ?? null,
         lane,
         nativeId: envelope.nativeId,
         clientId: `junction:${envelope.deliveryId}`,
@@ -122,9 +125,19 @@ export class PushDispatcher {
       if (res.status === 'error') {
         anyUnreachable = true;
         lastError = res.reason;
+        if (res.authError) {
+          anyAuthError = true;
+          lastAuthError = res.reason;
+        }
       }
     }
-    if (anyUnreachable) return { outcome: 'error', reason: lastError || 'IO gateway unreachable' };
+    if (anyUnreachable) {
+      return {
+        outcome: 'error',
+        reason: (anyAuthError ? lastAuthError : lastError) || lastError || 'IO gateway unreachable',
+        authError: anyAuthError,
+      };
+    }
     return { outcome: 'not_found' };
   }
 
@@ -176,8 +189,9 @@ export class PushDispatcher {
           });
           return;
         }
-        if (ioRes.outcome === 'error' && nextAttempt < 3) {
-          // Brief IO gateway restart: retry twice before falling back to Claude socket.
+        if (ioRes.outcome === 'error' && (ioRes.authError || nextAttempt < 3)) {
+          // Never misroute on IO gateway auth/permission rejection; on transient
+          // unavailability retry twice before falling back to Claude socket.
           this.#retryOrFail(envelope, nextAttempt, ioRes.reason);
           return;
         }

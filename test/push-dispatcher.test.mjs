@@ -1,12 +1,14 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { JunctionStore } from '../src/store.mjs';
 import { PushDispatcher } from '../src/push-dispatcher.mjs';
+import { sendIoGatewayNotify, wsUnixUrl, parseIoGatewayUrl } from '../src/io-gateway-client.mjs';
+import { loadConfig, initConfig } from '../src/config.mjs';
 import { sendOpenCodeSynthetic } from '../src/opencode-client.mjs';
 
 const cleanups = [];
@@ -40,6 +42,46 @@ async function startMockIoGateway({ ownedSessions = new Set(), requiredToken = n
   const { port } = wss.address();
   cleanups.push(() => new Promise((resolve) => wss.close(resolve)));
   return { url: `ws://127.0.0.1:${port}`, received };
+}
+
+async function startMockIoUnixGateway({ socketPath, ownedSessions = new Set(), rejectHandshakeStatus = null, rpcErrorCode = null } = {}) {
+  const received = [];
+  const seenHeaders = [];
+  const httpServer = createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  httpServer.on('upgrade', (req, socket, head) => {
+    seenHeaders.push(req.headers);
+    if (rejectHandshakeStatus) {
+      socket.write(`HTTP/1.1 ${rejectHandshakeStatus} Forbidden\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      received.push(msg.params);
+      if (rpcErrorCode) {
+        ws.send(JSON.stringify({ id: msg.id, error: { code: rpcErrorCode, message: 'forbidden method' } }));
+        return;
+      }
+      const key = `${msg.params.lane}:${msg.params.nativeId}`;
+      if (!ownedSessions.has(key)) {
+        ws.send(JSON.stringify({ id: msg.id, error: { code: 404, message: 'not found' } }));
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'io-sess-1', inputSeq: received.length } }));
+    });
+  });
+  await new Promise((resolve) => httpServer.listen(socketPath, resolve));
+  cleanups.push(async () => {
+    await new Promise((resolve) => wss.close(resolve));
+    await new Promise((resolve) => httpServer.close(resolve));
+  });
+  return { socketPath, url: wsUnixUrl(socketPath), received, seenHeaders };
 }
 
 async function startMockOpenCode({ corruptPayload = false, reorderKeys = false, status = 200 } = {}) {
@@ -199,5 +241,253 @@ describe('PushDispatcher (IO Prod + Standalone OpenCode)', () => {
     });
     await assert.doesNotReject(() => raceDispatcher.pump());
     assert.ok(logs.some((l) => l.event === 'push.complete_conflict'));
+  });
+
+  it('delivers over Unix domain socket (socketPath & ws+unix:) without bearer token, truncates >4000 chars, and normalizes config', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'junction-unix-gw-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const sockPath = join(dir, 'notify.sock');
+    const unixGw = await startMockIoUnixGateway({
+      socketPath: sockPath,
+      ownedSessions: new Set(['opencode:ses_unix_oc', 'claude:44444444-4444-4444-4444-444444444444']),
+    });
+
+    // 1. Direct socketPath delivery with >4000-char truncation and no token header
+    const longText = 'A'.repeat(4500);
+    const res1 = await sendIoGatewayNotify({
+      socketPath: sockPath,
+      lane: 'opencode',
+      nativeId: 'ses_unix_oc',
+      clientId: 'junction:d-unix-1',
+      input: longText,
+      title: '  Junction Unix Test  ',
+    });
+    assert.equal(res1.status, 'delivered');
+    assert.equal(res1.inputSeq, 1);
+    assert.equal(res1.gatewayUrl, `ws+unix:${sockPath}:/`);
+    assert.equal(unixGw.seenHeaders[0]['x-io-gateway-token'], undefined);
+    assert.ok(unixGw.received[0].input.endsWith('\n[truncated]'));
+    assert.ok(unixGw.received[0].input.length <= 4000);
+    assert.equal(unixGw.received[0].title, 'Junction Unix Test');
+
+    // 2. ws+unix: URL delivery returns not_found on unknown session
+    const res404 = await sendIoGatewayNotify({
+      gatewayUrl: `ws+unix:${sockPath}:/`,
+      lane: 'claude',
+      nativeId: 'unknown-session',
+      clientId: 'junction:d-unix-404',
+      input: 'hello',
+    });
+    assert.equal(res404.status, 'not_found');
+    assert.equal(res404.gatewayUrl, `ws+unix:${sockPath}:/`);
+
+    // 3. Config normalization via loadConfig and PushDispatcher end-to-end
+    const cfgPath = join(dir, 'config.json');
+    writeFileSync(cfgPath, JSON.stringify({
+      token: '0123456789abcdef0123456789abcdef',
+      stateDir: join(dir, 'state'),
+      ioGateways: [{ socketPath: sockPath }],
+    }), { mode: 0o600 });
+    const loaded = loadConfig(cfgPath);
+    assert.equal(loaded.ioGateways.length, 1);
+    assert.equal(loaded.ioGateways[0].url, `ws+unix:${sockPath}:/`);
+    assert.equal(loaded.ioGateways[0].transport, 'unix');
+    assert.equal(loaded.ioGateways[0].tokenFile, null);
+
+    // initConfig preserves raw socketPath entry without clobbering
+    initConfig(cfgPath);
+    const reloaded = loadConfig(cfgPath);
+    assert.equal(reloaded.ioGateways[0].url, `ws+unix:${sockPath}:/`);
+
+    const store = new JunctionStore(join(dir, 'junction.db'));
+    cleanups.push(() => store.close());
+    const sender = { vendor: 'antigravity', nativeId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb' };
+    const ioClaude = { vendor: 'claude-code', nativeId: '44444444-4444-4444-4444-444444444444', meta: { ioGateway: true } };
+    store.register(sender, { handle: 'sender', description: 'Unix test sender. Contact me for Unix tests.' });
+    store.register(ioClaude, { handle: 'io-claude-unix', description: 'Unix IO Claude manager. Contact me for Unix tests.' });
+    const sent = store.sendMessage(sender, { recipients: ['io-claude-unix'], text: 'Hello over notify.sock' });
+
+    const dispatcher = new PushDispatcher(store, { ioGateways: loaded.ioGateways });
+    await dispatcher.pump();
+    const receipt = store.readReceipt(sender, { messageId: sent.messageId });
+    assert.equal(receipt.deliveries[0].state, 'delivered');
+    assert.equal(receipt.deliveries[0].evidence.gatewayUrl, `ws+unix:${sockPath}:/`);
+  });
+
+  it('enforces loopback-only ws://, fail-closed tokenFile, and does not misroute push-io-or-claude-socket on HTTP 403 auth errors', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'junction-auth-gw-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    // URL validation & ws+unix edge cases
+    assert.throws(() => parseIoGatewayUrl('ws://192.168.1.50:43880'), /non-loopback/);
+    assert.throws(() => parseIoGatewayUrl('ws+unix://host/tmp/a.sock'), /unexpected authority/);
+    assert.throws(() => parseIoGatewayUrl('ws://127.0.0.1:43880/#frag'), /fragment/);
+    assert.throws(() => parseIoGatewayUrl('ws://user:pass@127.0.0.1:43880'), /embedded credentials/);
+    assert.throws(() => wsUnixUrl('relative.sock'), /Invalid Unix socket path/);
+    assert.throws(() => wsUnixUrl('/'), /Invalid Unix socket path/);
+    assert.throws(() => wsUnixUrl('/tmp/foo:/bar.sock'), /Invalid Unix socket path/);
+    assert.throws(() => wsUnixUrl('/tmp/my dir/notify.sock'), /Invalid Unix socket path/);
+    assert.throws(() => wsUnixUrl('/tmp/a#1.sock'), /Invalid Unix socket path/);
+    assert.throws(() => wsUnixUrl('/tmp/notify.sock/'), /Invalid Unix socket path/);
+
+    // Valid scheme variants (case-insensitive, triple-slash, no-colon, wss://)
+    assert.equal(parseIoGatewayUrl('WS+UNIX:///tmp/notify.sock:/').url, 'ws+unix:/tmp/notify.sock:/');
+    assert.equal(parseIoGatewayUrl('ws+unix:/tmp/notify.sock').url, 'ws+unix:/tmp/notify.sock:/');
+    assert.equal(parseIoGatewayUrl('wss://gw.example.com/ws').transport, 'tcp');
+
+    // Conflicting url + socketPath rejected
+    const bothRes = await sendIoGatewayNotify({
+      gatewayUrl: 'ws://127.0.0.1:43880',
+      socketPath: '/tmp/notify.sock',
+      lane: 'claude',
+      nativeId: 's1',
+      clientId: 'c1',
+      input: 'hi',
+    });
+    assert.equal(bothRes.status, 'error');
+    assert.match(bothRes.reason, /not both/);
+
+    // Explicit missing or non-ASCII tokenFile fails closed with authError (never throws)
+    const missingTok = await sendIoGatewayNotify({
+      gatewayUrl: 'ws://127.0.0.1:43880',
+      tokenFile: join(dir, 'does-not-exist.token'),
+      lane: 'claude',
+      nativeId: 's1',
+      clientId: 'c1',
+      input: 'hi',
+    });
+    assert.equal(missingTok.status, 'error');
+    assert.equal(missingTok.authError, true);
+
+    const badTokPath = join(dir, 'bad-unicode.token');
+    writeFileSync(badTokPath, 'tok\u2603bad\n', 'utf8');
+    const badTok = await sendIoGatewayNotify({
+      gatewayUrl: 'ws://127.0.0.1:43880',
+      tokenFile: badTokPath,
+      lane: 'claude',
+      nativeId: 's1',
+      clientId: 'c1',
+      input: 'hi',
+    });
+    assert.equal(badTok.status, 'error');
+    assert.equal(badTok.authError, true);
+
+    // Non-string input returns error without throwing
+    const badInput = await sendIoGatewayNotify({
+      gatewayUrl: 'ws://127.0.0.1:43880',
+      lane: 'claude',
+      nativeId: 's1',
+      clientId: 'c1',
+      input: null,
+    });
+    assert.equal(badInput.status, 'error');
+    assert.equal(badInput.authError, false);
+
+    // Top-level ioGatewaySocketPath works even when ioGateways: [] and survives initConfig
+    const shorthandCfg = join(dir, 'shorthand.json');
+    writeFileSync(shorthandCfg, JSON.stringify({
+      token: '0123456789abcdef0123456789abcdef',
+      stateDir: join(dir, 'state-short'),
+      ioGateways: [],
+      ioGatewaySocketPath: '/tmp/notify.sock',
+      ioGatewayTokenFile: '',
+    }), { mode: 0o600 });
+    assert.equal(loadConfig(shorthandCfg).ioGateways[0].url, 'ws+unix:/tmp/notify.sock:/');
+    assert.equal(loadConfig(shorthandCfg).ioGateways[0].tokenFile, null);
+    initConfig(shorthandCfg);
+    assert.equal(loadConfig(shorthandCfg).ioGateways[0].url, 'ws+unix:/tmp/notify.sock:/');
+
+    const conflictCfg = join(dir, 'conflict.json');
+    writeFileSync(conflictCfg, JSON.stringify({
+      token: '0123456789abcdef0123456789abcdef',
+      ioGatewaySocketPath: '/tmp/notify.sock',
+      ioGatewayUrl: 'ws://127.0.0.1:43880',
+    }), { mode: 0o600 });
+    assert.throws(() => loadConfig(conflictCfg), /not both/);
+
+    // JSON-RPC 403 returns authError: true
+    const sockRpc403 = join(dir, 'rpc403.sock');
+    await startMockIoUnixGateway({ socketPath: sockRpc403, rpcErrorCode: 403 });
+    const resRpc403 = await sendIoGatewayNotify({
+      socketPath: sockRpc403,
+      lane: 'claude',
+      nativeId: 's1',
+      clientId: 'c-rpc-403',
+      input: 'hi',
+    });
+    assert.equal(resRpc403.status, 'error');
+    assert.equal(resRpc403.authError, true);
+    assert.match(resRpc403.reason, /403/);
+
+    // Unix socket EACCES returns authError: true (when running non-root)
+    if (process.getuid?.() !== 0) {
+      const sockDenied = join(dir, 'denied.sock');
+      await startMockIoUnixGateway({ socketPath: sockDenied });
+      chmodSync(sockDenied, 0o000);
+      const resEacces = await sendIoGatewayNotify({
+        socketPath: sockDenied,
+        lane: 'claude',
+        nativeId: 's1',
+        clientId: 'c-eacces',
+        input: 'hi',
+      });
+      chmodSync(sockDenied, 0o600);
+      assert.equal(resEacces.status, 'error');
+      assert.equal(resEacces.authError, true);
+      assert.match(resEacces.reason, /EACCES/);
+    }
+
+    // HTTP 403 handshake rejection returns authError: true, preserves auth reason across
+    // multi-gateway failover, and does NOT misroute push-io-or-claude-socket to pull-claude-socket
+    const sock403 = join(dir, 'reject403.sock');
+    await startMockIoUnixGateway({ socketPath: sock403, rejectHandshakeStatus: 403 });
+    const res403 = await sendIoGatewayNotify({
+      socketPath: sock403,
+      lane: 'claude',
+      nativeId: '55555555-5555-5555-5555-555555555555',
+      clientId: 'junction:d-403',
+      input: 'hi',
+    });
+    assert.equal(res403.status, 'error');
+    assert.equal(res403.authError, true);
+    assert.match(res403.reason, /HTTP 403/);
+
+    const store = new JunctionStore(join(dir, 'junction.db'));
+    cleanups.push(() => store.close());
+    const sender = { vendor: 'antigravity', nativeId: 'cccccccc-cccc-cccc-cccc-cccccccccccc' };
+    const unhintedClaude = { vendor: 'claude-code', nativeId: '55555555-5555-5555-5555-555555555555' };
+    const transientClaude = { vendor: 'claude-code', nativeId: '66666666-6666-6666-6666-666666666666' };
+    store.register(sender, { handle: 'sender', description: 'Auth test sender. Contact me for auth tests.' });
+    store.register(unhintedClaude, { handle: 'maybe-io-claude', description: 'Unhinted Claude session. Contact me for auth tests.' });
+    store.register(transientClaude, { handle: 'transient-claude', description: 'Transient Claude session. Contact me for retry tests.' });
+    const sent = store.sendMessage(sender, { recipients: ['maybe-io-claude'], text: 'Do not misroute on 403' });
+
+    const dispatcher = new PushDispatcher(store, {
+      ioGateways: [{ socketPath: sock403 }, { socketPath: join(dir, 'missing-gw.sock') }],
+      maxAttempts: 3,
+    });
+    // Must stay on push-io-or-claude-socket and preserve the HTTP 403 auth error (not ENOENT from gw #2)
+    for (let i = 0; i < 3; i++) {
+      store.db.prepare('UPDATE deliveries SET retry_at = 0 WHERE message_id = ?').run(sent.messageId);
+      await dispatcher.pump();
+    }
+    const del = store.readReceipt(sender, { messageId: sent.messageId }).deliveries[0];
+    assert.equal(del.state, 'failed');
+    assert.equal(del.routeKind, 'push-io-or-claude-socket');
+    assert.match(del.error, /HTTP 403/);
+
+    // Non-auth transient unavailability on push-io-or-claude-socket still falls back on attempt 3
+    const sentTransient = store.sendMessage(sender, { recipients: ['transient-claude'], text: 'Transient fallback test' });
+    const transientDispatcher = new PushDispatcher(store, {
+      ioGateways: [{ socketPath: join(dir, 'missing-gw.sock') }],
+      maxAttempts: 5,
+    });
+    for (let i = 0; i < 3; i++) {
+      store.db.prepare('UPDATE deliveries SET retry_at = 0 WHERE message_id = ?').run(sentTransient.messageId);
+      await transientDispatcher.pump();
+    }
+    const delTransient = store.readReceipt(sender, { messageId: sentTransient.messageId }).deliveries[0];
+    assert.equal(delTransient.state, 'queued');
+    assert.equal(delTransient.routeKind, 'pull-claude-socket');
   });
 });
