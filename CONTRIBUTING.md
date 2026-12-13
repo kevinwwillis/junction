@@ -1,6 +1,6 @@
 # Contributing to Junction
 
-Contributions are very welcome! Junction currently ships with full support for **Linux + Node.js 24+** across **Google Antigravity**, **Claude Code**, and **OpenCode 2**.
+Contributions are very welcome! Junction currently ships with full support for **Linux + Node.js 24+** across **Google Antigravity**, **Claude Code**, **OpenCode 2**, and **OpenAI Codex**.
 
 ## High-Value Areas for Contributions
 
