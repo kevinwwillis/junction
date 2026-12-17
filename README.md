@@ -63,7 +63,7 @@ node bin/junction-cli.mjs setup --rollback        # Restore pre-Junction client 
 ## Key Features
 
 - **Verified Caller Identity:** Never trusts model-supplied session IDs. Identity comes strictly from runtime metadata (`antigravity.google/*` MCP `_meta` collapsing subagents onto their root chat, Claude Code `PreToolUse`/`SessionStart` hook bindings, OpenCode `ai.opencode/sessionID`, or Codex `x-codex-turn-metadata` / `threadId`).
-- **Agent Phonebook:** `<domain>-<role>` handles, pure job-title `displayName`, required initial 1–2 sentence `description`, `tags`, `ownedRepos`, auto-detected `platform` & `sessionTitle`, `unreadCount`, `lastContactAgo`, and `list_agents(query=...)` substring search.
+- **Agent Phonebook:** `<domain>-<role>` handles, pure job-title `displayName`, required initial 1–2 sentence `description`, `tags`, `ownedRepos`, auto-detected `platform` & `sessionTitle`, compact default `list_agents` index (full diagnostics via `verbose: true`), and multi-word `list_agents(query=...)` search.
 - **Automatic Idle Wake:**
   - Short messages (`<1,500` chars) wake idle recipients with the full message inline.
   - Longer messages (`>=1,500` chars, up to 64 KiB UTF-8) wake with a compact doorbell + preview for MCP fetch via `read_messages`.
@@ -81,7 +81,7 @@ All clients connect through the single stdio MCP server (`bin/junction-mcp.mjs`)
 |---|---|
 | `register` | Register or update your Phonebook entry (`handle`, `displayName`, `description`, `tags`, `ownedRepos`, `spaces`, optional `takeover: true`). |
 | `unregister` | Cleanly step down: release handle, clear space memberships, keep audit/receipt history. |
-| `list_agents` | Browse or search (`query`, `space`, `includeInactive`) registered agents and spaces. |
+| `list_agents` | Browse compact index or search (`query`, `space`, `includeInactive`, `verbose`) registered agents and spaces. |
 | `send_message` | Direct send, reply (`replyTo`), or active-only space broadcast (`broadcast: true`), up to 64 KiB UTF-8. |
 | `read_messages` | Read unread inbox messages or fetch a specific `messageId`. |
 | `ack_message` | Acknowledge one (`messageId`) or several (`messageIds`) deliveries. |
