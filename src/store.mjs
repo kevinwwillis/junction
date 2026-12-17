@@ -45,6 +45,40 @@ const STATUS_SORT_RANK = {
 };
 
 const ALLOWED_LIVENESS_META_KEYS = new Set(['confirmedStandaloneOpencode', 'ioGateway', 'codexApp']);
+const ROUTE_META_KEYS = ['recordsDir', 'appDataDir', 'ioGateway', 'codexApp', 'claudeDesktop', 'confirmedStandaloneOpencode'];
+
+function parseSessionKey(sessionKey) {
+  if (typeof sessionKey !== 'string') return null;
+  const idx = sessionKey.indexOf(':');
+  if (idx <= 0 || idx === sessionKey.length - 1) return null;
+  const vendor = sessionKey.slice(0, idx);
+  const nativeId = sessionKey.slice(idx + 1);
+  if (!VENDORS.has(vendor) || !nativeId.trim()) return null;
+  return { vendor, nativeId };
+}
+
+function extractRouteMeta(meta = {}) {
+  const out = {};
+  if (!meta || typeof meta !== 'object') return out;
+  for (const key of ROUTE_META_KEYS) {
+    if (meta[key] !== undefined) out[key] = meta[key];
+  }
+  return out;
+}
+
+function inferRouteMetaFromPlatform(vendor, platform) {
+  if (typeof platform !== 'string' || !platform) return {};
+  if (platform.startsWith('IO (')) return { ioGateway: true };
+  if (vendor === 'codex') {
+    if (platform === 'Codex Desktop') return { ioGateway: false, codexApp: true };
+    if (platform === 'Codex CLI') return { ioGateway: false, codexApp: false };
+  }
+  if (vendor === 'claude-code') {
+    if (platform === 'Claude Desktop') return { ioGateway: false, claudeDesktop: true };
+    if (platform === 'Claude CLI') return { ioGateway: false, claudeDesktop: false };
+  }
+  return {};
+}
 
 export function sessionKeyOf(vendor, nativeId) {
   requireThat(VENDORS.has(vendor), `Unsupported vendor: ${vendor}`);
@@ -260,6 +294,7 @@ export class JunctionStore {
         text TEXT NOT NULL,
         recipients_json TEXT NOT NULL,
         sender_meta_json TEXT,
+        sender_route_meta_json TEXT,
         created_at TEXT NOT NULL,
         UNIQUE (sender_session_key, client_key)
       );
@@ -273,6 +308,7 @@ export class JunctionStore {
         vendor TEXT NOT NULL,
         native_id TEXT NOT NULL,
         route_kind TEXT NOT NULL,
+        recipient_meta_json TEXT,
         state TEXT NOT NULL,
         attempt INTEGER NOT NULL DEFAULT 0,
         retry_at INTEGER NOT NULL DEFAULT 0,
@@ -312,6 +348,9 @@ export class JunctionStore {
     if (!delCols.has('lease_prev_state')) {
       this.db.exec('ALTER TABLE deliveries ADD COLUMN lease_prev_state TEXT');
     }
+    if (!delCols.has('recipient_meta_json')) {
+      this.db.exec('ALTER TABLE deliveries ADD COLUMN recipient_meta_json TEXT');
+    }
 
     const sesCols = new Set(this.db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name));
     if (!sesCols.has('tags_json')) {
@@ -338,6 +377,9 @@ export class JunctionStore {
     const msgCols = new Set(this.db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name));
     if (!msgCols.has('sender_meta_json')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN sender_meta_json TEXT');
+    }
+    if (!msgCols.has('sender_route_meta_json')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN sender_route_meta_json TEXT');
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status)');
 
@@ -940,6 +982,7 @@ export class JunctionStore {
     const result = this.transaction(() => {
       let spaceId = args.space !== undefined ? requireSlug(args.space, 'space') : DEFAULT_SPACE;
       let replyTo = null;
+      let parent = null;
       let targetSpecs = args.recipients;
 
       if (broadcast) {
@@ -950,22 +993,40 @@ export class JunctionStore {
       }
 
       if (args.replyTo !== undefined) {
-        if (!isRegisteredSender) {
-          throwUnregistered('Unregistered sessions cannot use replyTo; send directly to an open-intake handle or register first.');
-        }
         replyTo = requireString(args.replyTo, 'replyTo', { min: 1, max: 200 });
-        const parent = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(replyTo);
-        requireThat(parent, `Parent message "${replyTo}" not found`, 'NOT_FOUND', 404);
-        const isSenderOrRecipient = parent.sender_session_key === senderKey
-          || !!this.db.prepare('SELECT 1 FROM deliveries WHERE message_id = ? AND recipient_session_key = ?').get(replyTo, senderKey);
-        requireThat(isSenderOrRecipient, 'Cannot reply to a message you were not part of', 'FORBIDDEN', 403);
-        if (args.space !== undefined) {
-          requireThat(spaceId === parent.space, `replyTo belongs to space "${parent.space}", not "${spaceId}"`);
-        }
-        spaceId = parent.space;
-        if (targetSpecs === undefined && !broadcast) {
-          requireThat(parent.sender_session_key !== 'system', 'Cannot reply directly to a system message without explicit recipients');
-          targetSpecs = [parent.sender_session_key];
+        if (!isRegisteredSender) {
+          const wasRecipient = Boolean(
+            this.db.prepare('SELECT 1 FROM deliveries WHERE message_id = ? AND recipient_session_key = ?').get(replyTo, senderKey)
+          );
+          if (!wasRecipient) {
+            throwUnregistered('Unregistered sessions can only replyTo messages addressed to them from an open-intake handle (allowUnregisteredSenders: true).');
+          }
+          parent = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(replyTo);
+          if (!parent || parent.space !== DEFAULT_SPACE) {
+            throwUnregistered(`Unregistered sessions can only reply in space "${DEFAULT_SPACE}".`);
+          }
+          if (args.space !== undefined && spaceId !== DEFAULT_SPACE) {
+            throwUnregistered(`Unregistered sessions can only send to open-intake agents in space "${DEFAULT_SPACE}".`);
+          }
+          spaceId = parent.space;
+          if (targetSpecs === undefined && !broadcast) {
+            requireThat(parent.sender_session_key !== 'system', 'Cannot reply directly to a system message without explicit recipients');
+            targetSpecs = [parent.sender_session_key];
+          }
+        } else {
+          parent = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(replyTo);
+          requireThat(parent, `Parent message "${replyTo}" not found`, 'NOT_FOUND', 404);
+          const isSenderOrRecipient = parent.sender_session_key === senderKey
+            || !!this.db.prepare('SELECT 1 FROM deliveries WHERE message_id = ? AND recipient_session_key = ?').get(replyTo, senderKey);
+          requireThat(isSenderOrRecipient, 'Cannot reply to a message you were not part of', 'FORBIDDEN', 403);
+          if (args.space !== undefined) {
+            requireThat(spaceId === parent.space, `replyTo belongs to space "${parent.space}", not "${spaceId}"`);
+          }
+          spaceId = parent.space;
+          if (targetSpecs === undefined && !broadcast) {
+            requireThat(parent.sender_session_key !== 'system', 'Cannot reply directly to a system message without explicit recipients');
+            targetSpecs = [parent.sender_session_key];
+          }
         }
       }
 
@@ -986,6 +1047,7 @@ export class JunctionStore {
       // Resolve explicit recipients before checking idempotency so changed recipients trigger 409 CONFLICT.
       let resolvedTargets = null;
       let recipientKeys = null;
+      const parentSenderMeta = parent?.sender_meta_json ? parseJsonObject(parent.sender_meta_json) : null;
       if (!broadcast) {
         if (!Array.isArray(targetSpecs) || targetSpecs.length < 1 || targetSpecs.length > 64) {
           if (!isRegisteredSender) {
@@ -1010,17 +1072,55 @@ export class JunctionStore {
                 'Call register with a handle before sending messages (or send only to recipients registered with allowUnregisteredSenders: true)'
               );
             }
+            byKey.set(row.session_key, row);
           } else {
-            requireThat(row, `Recipient "${s}" is not registered`, 'NOT_FOUND', 404);
-            requireThat(row.status !== 'deregistered', `Recipient "${s}" is deregistered`, 'NOT_FOUND', 404);
-            requireThat(
-              this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, row.session_key),
-              `Recipient "${row.handle || row.session_key}" is not a member of space "${spaceId}"`,
-              'FORBIDDEN',
-              403
+            const isActiveSpaceMember = Boolean(
+              row
+              && row.status !== 'deregistered'
+              && this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, row.session_key)
             );
+            if (isActiveSpaceMember) {
+              byKey.set(row.session_key, row);
+            } else if (
+              parent
+              && s === parent.sender_session_key
+              && parent.sender_session_key !== 'system'
+              && (parentSenderMeta?.registered === false || Boolean(parent.sender_route_meta_json))
+            ) {
+              const parsedKey = parseSessionKey(parent.sender_session_key);
+              requireThat(parsedKey, `Recipient "${s}" is not registered`, 'NOT_FOUND', 404);
+              const ephemeralMeta = parent.sender_route_meta_json
+                ? extractRouteMeta(parseJsonObject(parent.sender_route_meta_json))
+                : (row
+                    ? extractRouteMeta(parseJsonObject(row.meta))
+                    : inferRouteMetaFromPlatform(parsedKey.vendor, parentSenderMeta?.platform));
+              if (initialRouteKind(parsedKey.vendor, ephemeralMeta) === 'pull-antigravity' && !ephemeralMeta.recordsDir) {
+                throw new JunctionError(
+                  'NOT_FOUND',
+                  `Cannot reply to unregistered Antigravity session "${s}" without captured route metadata`,
+                  404
+                );
+              }
+              const ephemeralMetaJson = JSON.stringify(ephemeralMeta);
+              byKey.set(parent.sender_session_key, {
+                session_key: parent.sender_session_key,
+                handle: null,
+                vendor: parsedKey.vendor,
+                native_id: parsedKey.nativeId,
+                meta: ephemeralMetaJson,
+                ephemeralMetaJson,
+              });
+            } else {
+              requireThat(row, `Recipient "${s}" is not registered`, 'NOT_FOUND', 404);
+              requireThat(row.status !== 'deregistered', `Recipient "${s}" is deregistered`, 'NOT_FOUND', 404);
+              requireThat(
+                this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, row.session_key),
+                `Recipient "${row.handle || row.session_key}" is not a member of space "${spaceId}"`,
+                'FORBIDDEN',
+                403
+              );
+            }
           }
-          byKey.set(row.session_key, row);
         }
         resolvedTargets = [...byKey.values()].sort((a, b) => a.session_key.localeCompare(b.session_key));
         recipientKeys = resolvedTargets.map((r) => r.session_key);
@@ -1080,15 +1180,21 @@ export class JunctionStore {
             ...(unregisteredStatus !== 'unregistered' ? { senderStatus: unregisteredStatus } : {}),
             ...(rawSender?.last_handle ? { lastHandle: rawSender.last_handle } : {}),
           };
+      const senderRouteMetaJson = isRegisteredSender
+        ? null
+        : JSON.stringify(extractRouteMeta({
+            ...(rawSender ? parseJsonObject(rawSender.meta) : {}),
+            ...rawVerifiedMeta,
+          }));
       const senderHandle = isRegisteredSender ? sender.handle : senderKey;
 
       this.db.prepare(`
-        INSERT INTO messages(id, sender_session_key, sender_handle, client_key, space, reply_to, broadcast, text, recipients_json, sender_meta_json, created_at)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages(id, sender_session_key, sender_handle, client_key, space, reply_to, broadcast, text, recipients_json, sender_meta_json, sender_route_meta_json, created_at)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         messageId, senderKey, senderHandle, clientKey, spaceId,
         replyTo, broadcast ? 1 : 0, text, JSON.stringify(recipientKeys),
-        senderMeta ? JSON.stringify(senderMeta) : null, now
+        senderMeta ? JSON.stringify(senderMeta) : null, senderRouteMetaJson, now
       );
 
       for (const target of resolvedTargets) {
@@ -1097,11 +1203,12 @@ export class JunctionStore {
         this.db.prepare(`
           INSERT INTO deliveries(
             id, message_id, recipient_session_key, recipient_handle, vendor, native_id,
-            route_kind, state, attempt, retry_at, created_at, updated_at
-          ) VALUES(?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, ?)
+            route_kind, recipient_meta_json, state, attempt, retry_at, created_at, updated_at
+          ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, ?)
         `).run(
           deliveryId, messageId, target.session_key, target.handle || target.session_key,
-          target.vendor, target.native_id, initialRouteKind(target.vendor, meta), now, now
+          target.vendor, target.native_id, initialRouteKind(target.vendor, meta),
+          target.ephemeralMetaJson ?? null, now, now
         );
       }
 
@@ -1124,7 +1231,12 @@ export class JunctionStore {
     this.syncCallerMeta(caller);
     const sessionKey = sessionKeyOf(caller.vendor, caller.nativeId);
     const rawSelf = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(sessionKey);
-    requireThat(rawSelf, 'Call register first before reading messages', 'UNREGISTERED', 403);
+    if (!rawSelf) {
+      const hasDeliveries = Boolean(
+        this.db.prepare('SELECT 1 FROM deliveries WHERE recipient_session_key = ? LIMIT 1').get(sessionKey)
+      );
+      requireThat(hasDeliveries, 'Call register first before reading messages', 'UNREGISTERED', 403);
+    }
     const deregisteredHint = this.#buildDeregisteredHint(rawSelf);
 
     const limit = requireInt(args.limit, 20, 1, 50, 'limit');
@@ -1209,7 +1321,12 @@ export class JunctionStore {
     this.syncCallerMeta(caller);
     const sessionKey = sessionKeyOf(caller.vendor, caller.nativeId);
     const rawSelf = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(sessionKey);
-    requireThat(rawSelf, 'Call register first before acknowledging messages', 'UNREGISTERED', 403);
+    if (!rawSelf) {
+      const hasDeliveries = Boolean(
+        this.db.prepare('SELECT 1 FROM deliveries WHERE recipient_session_key = ? LIMIT 1').get(sessionKey)
+      );
+      requireThat(hasDeliveries, 'Call register first before acknowledging messages', 'UNREGISTERED', 403);
+    }
     const deregisteredHint = this.#buildDeregisteredHint(rawSelf);
 
     const ids = [];
@@ -1341,10 +1458,37 @@ export class JunctionStore {
         const delId = randomUUID();
         const toolLabel = tool ? ` on ${tool}` : '';
         const text = `FYI: Junction feedback [${feedbackId}] (${kind}${toolLabel}) from ${fromLabel}: ${summary}\n\n${details}`;
+        const isUnregisteredFeedback = !senderHandle || rawSelf?.status === 'deregistered';
+        const fbRawTitle = typeof verifiedMeta.sessionTitle === 'string' && verifiedMeta.sessionTitle.trim()
+          ? verifiedMeta.sessionTitle.replace(/\s+/g, ' ').trim().slice(0, 200)
+          : null;
+        const fbStatus = rawSelf
+          ? (rawSelf.status === 'deregistered' ? 'deregistered' : 'displaced')
+          : 'unregistered';
+        const fbSenderMeta = isUnregisteredFeedback
+          ? {
+              registered: false,
+              vendor: caller.vendor,
+              platform: senderPlatform,
+              sessionTitle: fbRawTitle || null,
+              ...(fbStatus !== 'unregistered' ? { senderStatus: fbStatus } : {}),
+              ...(rawSelf?.last_handle ? { lastHandle: rawSelf.last_handle } : {}),
+            }
+          : null;
+        const fbRouteMetaJson = isUnregisteredFeedback
+          ? JSON.stringify(extractRouteMeta({
+              ...(rawSelf ? parseJsonObject(rawSelf.meta) : {}),
+              ...verifiedMeta,
+            }))
+          : null;
         this.db.prepare(`
-          INSERT INTO messages(id, sender_session_key, sender_handle, client_key, space, reply_to, broadcast, text, recipients_json, created_at)
-          VALUES(?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)
-        `).run(messageId, senderKey, senderHandle || senderKey, `feedback:${feedbackId}`, DEFAULT_SPACE, text, JSON.stringify([manager.session_key]), now);
+          INSERT INTO messages(id, sender_session_key, sender_handle, client_key, space, reply_to, broadcast, text, recipients_json, sender_meta_json, sender_route_meta_json, created_at)
+          VALUES(?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?)
+        `).run(
+          messageId, senderKey, senderHandle || senderKey, `feedback:${feedbackId}`, DEFAULT_SPACE,
+          text, JSON.stringify([manager.session_key]),
+          fbSenderMeta ? JSON.stringify(fbSenderMeta) : null, fbRouteMetaJson, now
+        );
         this.db.prepare(`
           INSERT INTO deliveries(
             id, message_id, recipient_session_key, recipient_handle, vendor, native_id,
@@ -1735,7 +1879,7 @@ export class JunctionStore {
       params.push(scanLimit);
       const candidates = this.db.prepare(`
         SELECT d.*, m.sender_handle, m.sender_session_key, m.sender_meta_json, m.space, m.reply_to, m.text,
-               COALESCE(s.meta, '{}') AS session_meta
+               COALESCE(NULLIF(d.recipient_meta_json, ''), s.meta, '{}') AS session_meta
         FROM deliveries d
         JOIN messages m ON m.id = d.message_id
         LEFT JOIN sessions s ON s.session_key = d.recipient_session_key

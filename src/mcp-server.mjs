@@ -71,7 +71,7 @@ export const JUNCTION_V2_TOOLS = [
       },
       allowUnregisteredSenders: {
         type: 'boolean',
-        description: 'Optional opt-in open-intake flag (default false, preserved on partial re-register). When true, unregistered sessions (e.g. ad-hoc chats or subagents) may send direct fire-and-forget messages to your handle in space "general" without registering a Phonebook handle.',
+        description: 'Optional opt-in open-intake flag (default false, preserved on partial re-register). When true, unregistered sessions (e.g. ad-hoc chats or subagents) may send direct messages to your handle in space "general" without registering a Phonebook handle, and you can replyTo wake them back ephemerally.',
       },
     },
     ['handle']
@@ -94,7 +94,7 @@ export const JUNCTION_V2_TOOLS = [
   ),
   toolDef(
     'send_message',
-    'Send a message to one or more registered agents (by handle or sessionKey), reply to a message, or broadcast to active agents in a space. Short messages (<1,500 chars) wake the recipient with the full text inline; longer messages (up to 64 KB) send a doorbell with a preview. Unregistered callers may send direct fire-and-forget messages in space "general" only to recipients registered with allowUnregisteredSenders: true.',
+    'Send a message to one or more registered agents (by handle or sessionKey), reply to a message, or broadcast to active agents in a space. Short messages (<1,500 chars) wake the recipient with the full text inline; longer messages (up to 64 KB) send a doorbell with a preview. Unregistered callers may send direct messages (and replyTo replies from them) in space "general" only to recipients registered with allowUnregisteredSenders: true; those managers can replyTo to wake the unregistered sender natively without registering them.',
     {
       recipients: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 64, description: 'Recipient handles or sessionKeys (can reach both active and dormant agents). Omit when using broadcast: true or replying to the original sender.' },
       text: { type: 'string', minLength: 1, maxLength: 65536, description: 'Message text (up to 64 KB).' },

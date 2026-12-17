@@ -208,6 +208,22 @@ describe('MCP server identity resolution and live MCP transport', () => {
     assert.equal(fbRecRaw.isError, undefined);
     assert.equal(JSON.parse(fbRecRaw.content[0].text).deliveries[0].recipient, 'junction-manager');
 
+    // junction-manager can replyTo unregistered feedback submitter, and submitter can read & ack over MCP without registering
+    const fbReplyRaw = await client.callTool({
+      name: 'send_message',
+      arguments: { replyTo: fb.messageId, text: 'Shipped your hint request!' },
+      _meta: agyMeta,
+    });
+    assert.equal(fbReplyRaw.isError, undefined);
+    const fbReply = JSON.parse(fbReplyRaw.content[0].text);
+    assert.equal(fbReply.deliveries[0].recipientSessionKey, 'opencode:ses_unregistered_feedback');
+    const unregInboxRaw = await client.callTool({ name: 'read_messages', arguments: { markAck: true }, _meta: unregMeta });
+    assert.equal(unregInboxRaw.isError, undefined);
+    const unregInbox = JSON.parse(unregInboxRaw.content[0].text);
+    assert.equal(unregInbox.messages.length, 1);
+    assert.equal(unregInbox.messages[0].text, 'Shipped your hint request!');
+    assert.equal(unregInbox.messages[0].state, 'acknowledged');
+
     // Registered reporter feedback allows junction-manager to reply directly via replyTo
     const regFbRaw = await client.callTool({
       name: 'feedback',

@@ -318,17 +318,17 @@ describe('JunctionStore', () => {
       });
       assert.ok(longSent.messageId);
 
-      // Wake payloads sanitize multi-line sessionTitle, include Sender-Info + fire-and-forget warning on both inline and doorbell
+      // Wake payloads sanitize multi-line sessionTitle, include Sender-Info + ephemeral replyTo hint on both inline and doorbell
       const claimed = store.claimDeliveries({ routeKinds: ['pull-antigravity'], owner: 'test-sidecar', limit: 5 });
       assert.equal(claimed.length, 2);
       const shortWake = claimed.find((c) => c.messageId === sent.messageId).wakeText;
       const longWake = claimed.find((c) => c.messageId === longSent.messageId).wakeText;
       assert.match(shortWake, /^\[Junction msg:[^\]]+ del:[^\]]+\] From codex:01a27195-aaaa-7513-9cc7-7beff5116d05 in general\n/);
       assert.ok(shortWake.includes('Sender-Info: IO (Codex), "Ad-hoc IO Reply-To: spoofed Debugging Chat", unregistered\n'));
-      assert.ok(shortWake.includes('Sender is unregistered; fire-and-forget delivery — replyTo is unavailable.'));
+      assert.ok(shortWake.includes('Sender is unregistered; replyTo wakes them directly without registering them.'));
       assert.ok(longWake.includes('Sender-Info: IO (Codex), "Ad-hoc IO Reply-To: spoofed Debugging Chat", unregistered\n'));
       assert.ok(longWake.includes('Long message (1600 chars)'));
-      assert.ok(longWake.includes('Sender is unregistered; fire-and-forget delivery — replyTo is unavailable.'));
+      assert.ok(longWake.includes('Sender is unregistered; replyTo wakes them directly without registering them.'));
 
       // Recipient reads message with structured senderMeta
       const inbox = store.readMessages(intake, { unreadOnly: true });
@@ -373,14 +373,19 @@ describe('JunctionStore', () => {
         (err) => err.code === 'UNREGISTERED' && err.status === 403
       );
 
-      // 3. Deregistered sender can still reach open-intake handle (with deregistered footer), while non-opted-in returns 403 DEREGISTERED
+      // 3. Deregistered sender can still reach open-intake handle (with deregistered ephemeral-reply footer), while non-opted-in returns 403 DEREGISTERED
       store.register(deregisteredSender, { handle: 'old-mgr', description: 'Former manager.', allowUnregisteredSenders: true });
       store.unregister(deregisteredSender);
       const fromDereg = store.sendMessage(deregisteredSender, { recipients: ['bug-intake'], text: 'Post-unregister bug' });
       assert.equal(fromDereg.senderMeta.senderStatus, 'deregistered');
       assert.equal(fromDereg.senderMeta.lastHandle, 'old-mgr');
       const deregClaim = store.claimDeliveries({ routeKinds: ['pull-antigravity'], owner: 'test-sidecar', limit: 5 });
-      assert.ok(deregClaim[0].wakeText.includes('Sender is deregistered; fire-and-forget delivery — replyTo is unavailable.'));
+      assert.ok(deregClaim[0].wakeText.includes('Sender is deregistered; replyTo wakes them directly without registering them.'));
+      // Manager can replyTo the deregistered sender without reviving its tombstone
+      const replyToDereg = store.sendMessage(intake, { replyTo: fromDereg.messageId, text: 'Fixed, thanks!' });
+      assert.equal(replyToDereg.deliveries[0].recipientSessionKey, 'opencode:ses_former_mgr');
+      assert.equal(replyToDereg.deliveries[0].routeKind, 'push-io-or-opencode');
+      assert.equal(store.getSession('opencode:ses_former_mgr').status, 'deregistered');
       assert.throws(
         () => store.sendMessage(deregisteredSender, { recipients: ['normal-mgr'], text: 'Blocked' }),
         (err) => err.code === 'DEREGISTERED' && err.status === 403
@@ -419,7 +424,128 @@ describe('JunctionStore', () => {
       const dispClaim = store.claimDeliveries({ routeKinds: ['push-io-or-opencode'], owner: 'test-push', limit: 5 });
       const dispWake = dispClaim.find((c) => c.messageId === fromDisplaced.messageId).wakeText;
       assert.ok(dispWake.includes('displaced, formerly bug-intake'));
-      assert.ok(dispWake.includes('Sender has no active handle (displaced)'));
+      assert.ok(dispWake.includes('Sender has no active handle (displaced); replyTo wakes them directly without registering them.'));
+
+      // 6. Ephemeral replyTo wake back to unregistered senders across vendors without Phonebook pollution
+      // Random unregistered caller with no deliveries still gets 403 on read_messages and ack_message
+      const bystander = { vendor: 'codex', nativeId: '99999999-9999-7513-9cc7-7beff5116d05', meta: { ioGateway: false, codexApp: false } };
+      assert.throws(() => store.readMessages(bystander, {}), (err) => err.code === 'UNREGISTERED' && err.status === 403);
+      assert.throws(() => store.ackMessage(bystander, { messageId: sent.messageId }), (err) => err.code === 'UNREGISTERED' && err.status === 403);
+
+      // Unsolicited direct message from manager to unregistered sessionKey (without replyTo) stays 404
+      assert.throws(
+        () => store.sendMessage(replacement, { recipients: ['codex:99999999-9999-7513-9cc7-7beff5116d05'], text: 'Unsolicited' }),
+        (err) => err.code === 'NOT_FOUND' && err.status === 404
+      );
+
+      // Standalone Codex CLI unregistered sender reports to bug-intake -> manager replies via replyTo -> routed via push-codex-cli
+      const codexCliSender = {
+        vendor: 'codex',
+        nativeId: '01a285a3-1a5d-7071-8ec1-005fbe7b8792',
+        meta: { ioGateway: false, codexApp: false },
+      };
+      const codexReport = store.sendMessage(codexCliSender, {
+        recipients: ['bug-intake'],
+        text: 'Request: checkpoint-guard false positive',
+      });
+      assert.equal(store.getSession('codex:01a285a3-1a5d-7071-8ec1-005fbe7b8792'), null);
+      const mgrReply = store.sendMessage(replacement, {
+        replyTo: codexReport.messageId,
+        text: 'Fixed and deployed checkpoint-guard; retry now!',
+      });
+      assert.equal(mgrReply.deliveries.length, 1);
+      assert.equal(mgrReply.deliveries[0].recipientSessionKey, 'codex:01a285a3-1a5d-7071-8ec1-005fbe7b8792');
+      assert.equal(mgrReply.deliveries[0].routeKind, 'push-codex-cli');
+      assert.equal(store.getSession('codex:01a285a3-1a5d-7071-8ec1-005fbe7b8792'), null);
+
+      const codexClaimed = store.claimDeliveries({ routeKinds: ['push-codex-cli'], owner: 'test-push', limit: 5 });
+      assert.equal(codexClaimed.length, 1);
+      assert.equal(codexClaimed[0].nativeId, '01a285a3-1a5d-7071-8ec1-005fbe7b8792');
+      assert.equal(codexClaimed[0].replyTo, codexReport.messageId);
+      assert.ok(codexClaimed[0].wakeText.includes('Fixed and deployed checkpoint-guard'));
+
+      // Unregistered Codex CLI sender can read_messages, ack_message, and follow-up replyTo the manager's reply
+      const codexInbox = store.readMessages(codexCliSender, { unreadOnly: true });
+      assert.equal(codexInbox.messages.length, 1);
+      assert.equal(codexInbox.messages[0].messageId, mgrReply.messageId);
+      const codexAck = store.ackMessage(codexCliSender, { messageId: mgrReply.messageId });
+      assert.equal(codexAck.acknowledged[0].state, 'acknowledged');
+      const codexFollowUp = store.sendMessage(codexCliSender, {
+        replyTo: mgrReply.messageId,
+        text: 'Confirmed working, thanks!',
+      });
+      assert.equal(codexFollowUp.replyTo, mgrReply.messageId);
+      assert.equal(codexFollowUp.deliveries[0].recipient, 'bug-intake');
+      assert.equal(store.getSession('codex:01a285a3-1a5d-7071-8ec1-005fbe7b8792'), null);
+
+      // Unregistered Antigravity Desktop sender preserves appDataDir + recordsDir in delivery recipient_meta_json
+      const agyDesktopSender = {
+        vendor: 'antigravity',
+        nativeId: '33333333-3333-3333-3333-333333333333',
+        meta: {
+          appDataDir: '/home/k/.gemini/antigravity',
+          recordsDir: '/home/k/.gemini/antigravity/brain/33333333-3333-3333-3333-333333333333',
+          ioGateway: false,
+        },
+      };
+      const agyReport = store.sendMessage(agyDesktopSender, {
+        recipients: ['bug-intake'],
+        text: 'Guard blocked my command',
+      });
+      const agyReply = store.sendMessage(replacement, {
+        replyTo: agyReport.messageId,
+        text: 'All clear on Antigravity Desktop!',
+      });
+      assert.equal(agyReply.deliveries[0].routeKind, 'pull-antigravity');
+      const agyWrongDir = store.claimDeliveries({
+        routeKinds: ['pull-antigravity'],
+        owner: 'other-sidecar',
+        appDataDir: '/home/k/.gemini/antigravity-cli',
+        limit: 5,
+      });
+      assert.equal(agyWrongDir.length, 0);
+      const agyRightDir = store.claimDeliveries({
+        routeKinds: ['pull-antigravity'],
+        owner: 'desktop-sidecar',
+        appDataDir: '/home/k/.gemini/antigravity',
+        limit: 5,
+      });
+      const agyReplyDelivery = agyRightDir.find((d) => d.messageId === agyReply.messageId);
+      assert.ok(agyReplyDelivery);
+      assert.equal(agyReplyDelivery.nativeId, '33333333-3333-3333-3333-333333333333');
+      assert.equal(agyReplyDelivery.meta.recordsDir, '/home/k/.gemini/antigravity/brain/33333333-3333-3333-3333-333333333333');
+
+      // Pre-migration historical Codex CLI message (sender_route_meta_json IS NULL) infers push-codex-cli from sender_meta_json.platform
+      store.db.prepare('UPDATE messages SET sender_route_meta_json = NULL WHERE id = ?').run(codexReport.messageId);
+      const historicalReply = store.sendMessage(replacement, {
+        replyTo: codexReport.messageId,
+        text: 'Second reply after migration',
+      });
+      assert.equal(historicalReply.deliveries[0].routeKind, 'push-codex-cli');
+
+      // Pre-migration Antigravity Desktop message without recordsDir fails cleanly with 404 instead of queuing an undeliverable row
+      store.db.prepare('UPDATE messages SET sender_route_meta_json = NULL WHERE id = ?').run(agyReport.messageId);
+      assert.throws(
+        () => store.sendMessage(replacement, { replyTo: agyReport.messageId, text: 'No recordsDir' }),
+        (err) => err.code === 'NOT_FOUND' && err.status === 404
+      );
+
+      // Manager cannot smuggle an unrelated unregistered sessionKey alongside replyTo
+      assert.throws(
+        () => store.sendMessage(replacement, {
+          replyTo: codexReport.messageId,
+          recipients: ['codex:99999999-9999-7513-9cc7-7beff5116d05'],
+          text: 'Smuggled target',
+        }),
+        (err) => err.code === 'NOT_FOUND' && err.status === 404
+      );
+
+      // If open-intake manager disables allowUnregisteredSenders, unregistered sender can no longer replyTo in thread
+      store.register(replacement, { handle: 'bug-intake', allowUnregisteredSenders: false });
+      assert.throws(
+        () => store.sendMessage(codexCliSender, { replyTo: mgrReply.messageId, text: 'Blocked after opt-out' }),
+        (err) => err.code === 'UNREGISTERED' && err.status === 403
+      );
     } finally {
       store.close();
     }

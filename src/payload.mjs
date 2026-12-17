@@ -34,15 +34,15 @@ export function formatWakePayload({
   const replyLine = replyTo ? `\nReply-To: ${replyTo}` : '';
   const senderInfo = formatUnregisteredSenderNote(senderMeta);
   const senderLine = senderInfo ? `\nSender-Info: ${senderInfo.note}` : '';
-  const fireAndForgetHint = senderInfo
+  const ephemeralReplyHint = senderInfo
     ? (senderInfo.stateLabel === 'displaced'
-        ? 'Sender has no active handle (displaced); fire-and-forget intake delivery.'
-        : `Sender is ${senderInfo.stateLabel}; fire-and-forget delivery — replyTo is unavailable.`)
+        ? 'Sender has no active handle (displaced); replyTo wakes them directly without registering them.'
+        : `Sender is ${senderInfo.stateLabel}; replyTo wakes them directly without registering them.`)
     : null;
 
   if (text.length < INLINE_CHAR_LIMIT) {
-    const footer = fireAndForgetHint
-      ? `(Acknowledge with ack_message(messageId="${messageId}"). ${fireAndForgetHint})`
+    const footer = ephemeralReplyHint
+      ? `(Acknowledge with ack_message(messageId="${messageId}") or reply with send_message(replyTo="${messageId}", ...). ${ephemeralReplyHint})`
       : `(Acknowledge with ack_message(messageId="${messageId}") or reply with send_message(replyTo="${messageId}", ...).)`;
     return `${header}${replyLine}${senderLine}\n\n${text}\n\n${footer}`;
   }
@@ -51,7 +51,7 @@ export function formatWakePayload({
   const preview = singleLine.length > PREVIEW_CHAR_LIMIT
     ? `${singleLine.slice(0, PREVIEW_CHAR_LIMIT)}...`
     : singleLine;
-  const doorbellFooter = fireAndForgetHint ? ` (${fireAndForgetHint})` : '';
+  const doorbellFooter = ephemeralReplyHint ? ` (${ephemeralReplyHint})` : '';
 
   return `${header}${replyLine}${senderLine}\nLong message (${text.length} chars). Preview: ${preview}\nCall read_messages(messageId="${messageId}") to read the full message, then ack_message(messageId="${messageId}").${doorbellFooter}`;
 }
