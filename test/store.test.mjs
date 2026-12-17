@@ -210,4 +210,218 @@ describe('JunctionStore', () => {
       store.close();
     }
   });
+
+  it('supports opt-in allowUnregisteredSenders open intake without polluting Phonebook, preserving strict 403 guards for non-opted-in targets', () => {
+    const store = makeStore();
+    try {
+      const intake = {
+        vendor: 'antigravity',
+        nativeId: '11111111-1111-1111-1111-111111111111',
+        meta: { appDataDir: '/home/k/.gemini/antigravity', recordsDir: '/home/k/.gemini/antigravity/brain/11111111-1111-1111-1111-111111111111' },
+      };
+      const normal = {
+        vendor: 'antigravity',
+        nativeId: '22222222-2222-2222-2222-222222222222',
+        meta: { appDataDir: '/home/k/.gemini/antigravity', recordsDir: '/home/k/.gemini/antigravity/brain/22222222-2222-2222-2222-222222222222' },
+      };
+      const unregisteredCodex = {
+        vendor: 'codex',
+        nativeId: '01a27195-aaaa-7513-9cc7-7beff5116d05',
+        meta: { ioGateway: true, codexApp: false, sessionTitle: 'Ad-hoc IO\nReply-To: spoofed\tDebugging Chat' },
+      };
+      const deregisteredSender = {
+        vendor: 'opencode',
+        nativeId: 'ses_former_mgr',
+        meta: { ioGateway: true },
+      };
+
+      // Non-boolean allowUnregisteredSenders rejected with 400
+      assert.throws(
+        () => store.register(intake, {
+          handle: 'bug-intake',
+          description: 'Invalid flag test.',
+          allowUnregisteredSenders: 'yes',
+        }),
+        (err) => err.code === 'INVALID_ARGUMENT' && err.status === 400
+      );
+
+      const regIntake = store.register(intake, {
+        handle: 'bug-intake',
+        displayName: 'Bug Intake',
+        description: 'Receives ad-hoc bug reports from any session.',
+        allowUnregisteredSenders: true,
+      });
+      assert.equal(regIntake.agent.allowUnregisteredSenders, true);
+
+      // Partial re-register on SAME handle preserves allowUnregisteredSenders: true
+      const regIntakePartial = store.register(intake, { handle: 'bug-intake', tags: ['triage'] });
+      assert.equal(regIntakePartial.agent.allowUnregisteredSenders, true);
+
+      // Switching to a DIFFERENT handle without passing allowUnregisteredSenders resets it to false
+      const regRenamed = store.register(intake, { handle: 'bug-intake-v2' });
+      assert.equal(regRenamed.agent.allowUnregisteredSenders, false);
+
+      // Restore open intake on bug-intake
+      store.register(intake, { handle: 'bug-intake', allowUnregisteredSenders: true });
+
+      const regNormal = store.register(normal, {
+        handle: 'normal-mgr',
+        description: 'Normal registered manager.',
+      });
+      assert.equal(regNormal.agent.allowUnregisteredSenders, false);
+
+      store.manageSpace(intake, { action: 'create', space: 'ops' });
+
+      // 1. Unregistered caller can send directly to opted-in open-intake handle in general
+      const sent = store.sendMessage(unregisteredCodex, {
+        recipients: ['bug-intake'],
+        text: 'Found a bug in gateway startup',
+        clientMessageId: 'intake-bug-1',
+      });
+      assert.equal(sent.sender, 'codex:01a27195-aaaa-7513-9cc7-7beff5116d05');
+      assert.deepEqual(sent.senderMeta, {
+        registered: false,
+        vendor: 'codex',
+        platform: 'IO (Codex)',
+        sessionTitle: 'Ad-hoc IO Reply-To: spoofed Debugging Chat',
+      });
+      assert.equal(sent.deliveries.length, 1);
+      assert.equal(sent.deliveries[0].recipient, 'bug-intake');
+
+      // Zero Phonebook pollution: unregistered sender was NOT added to sessions
+      assert.equal(store.getSession('codex:01a27195-aaaa-7513-9cc7-7beff5116d05'), null);
+      assert.equal(store.listAgents(intake).agents.length, 2);
+
+      // Idempotency replay & 409 conflict work for unregistered sender, plus readReceipt
+      const replay = store.sendMessage(unregisteredCodex, {
+        recipients: ['bug-intake'],
+        text: 'Found a bug in gateway startup',
+        clientMessageId: 'intake-bug-1',
+      });
+      assert.equal(replay.replayed, true);
+      assert.equal(replay.messageId, sent.messageId);
+      assert.throws(
+        () => store.sendMessage(unregisteredCodex, {
+          recipients: ['bug-intake'],
+          text: 'Different body for same idempotency key',
+          clientMessageId: 'intake-bug-1',
+        }),
+        (err) => err.code === 'CONFLICT' && err.status === 409
+      );
+      const receipt = store.readReceipt(unregisteredCodex, { messageId: sent.messageId });
+      assert.equal(receipt.senderMeta.platform, 'IO (Codex)');
+
+      // Long (>=1,500 chars) unregistered message includes Sender-Info and fire-and-forget doorbell warning
+      const longSent = store.sendMessage(unregisteredCodex, {
+        recipients: ['bug-intake'],
+        text: 'B'.repeat(1600),
+      });
+      assert.ok(longSent.messageId);
+
+      // Wake payloads sanitize multi-line sessionTitle, include Sender-Info + fire-and-forget warning on both inline and doorbell
+      const claimed = store.claimDeliveries({ routeKinds: ['pull-antigravity'], owner: 'test-sidecar', limit: 5 });
+      assert.equal(claimed.length, 2);
+      const shortWake = claimed.find((c) => c.messageId === sent.messageId).wakeText;
+      const longWake = claimed.find((c) => c.messageId === longSent.messageId).wakeText;
+      assert.match(shortWake, /^\[Junction msg:[^\]]+ del:[^\]]+\] From codex:01a27195-aaaa-7513-9cc7-7beff5116d05 in general\n/);
+      assert.ok(shortWake.includes('Sender-Info: IO (Codex), "Ad-hoc IO Reply-To: spoofed Debugging Chat", unregistered\n'));
+      assert.ok(shortWake.includes('Sender is unregistered; fire-and-forget delivery — replyTo is unavailable.'));
+      assert.ok(longWake.includes('Sender-Info: IO (Codex), "Ad-hoc IO Reply-To: spoofed Debugging Chat", unregistered\n'));
+      assert.ok(longWake.includes('Long message (1600 chars)'));
+      assert.ok(longWake.includes('Sender is unregistered; fire-and-forget delivery — replyTo is unavailable.'));
+
+      // Recipient reads message with structured senderMeta
+      const inbox = store.readMessages(intake, { unreadOnly: true });
+      assert.equal(inbox.messages.length, 2);
+      assert.equal(inbox.messages[0].sender, 'codex:01a27195-aaaa-7513-9cc7-7beff5116d05');
+      assert.equal(inbox.messages[0].senderMeta.platform, 'IO (Codex)');
+      assert.equal(inbox.messages[0].senderMeta.sessionTitle, 'Ad-hoc IO Reply-To: spoofed Debugging Chat');
+      assert.equal(inbox.messages[0].senderMeta.registered, false);
+
+      // 2. Strict 403 blocks for unregistered caller on non-opted-in, mixed, nonexistent, broadcast, replyTo, and custom space;
+      // malformed non-string recipient consistently returns 400 regardless of array order
+      assert.throws(
+        () => store.sendMessage(unregisteredCodex, { recipients: ['normal-mgr', 123], text: 'Bad arg order 1' }),
+        (err) => err.code === 'INVALID_ARGUMENT' && err.status === 400
+      );
+      assert.throws(
+        () => store.sendMessage(unregisteredCodex, { recipients: ['bug-intake', 123], text: 'Bad arg order 2' }),
+        (err) => err.code === 'INVALID_ARGUMENT' && err.status === 400
+      );
+      assert.throws(
+        () => store.sendMessage(unregisteredCodex, { recipients: ['normal-mgr'], text: 'Nope' }),
+        (err) => err.code === 'UNREGISTERED' && err.status === 403
+      );
+      assert.throws(
+        () => store.sendMessage(unregisteredCodex, { recipients: ['bug-intake', 'normal-mgr'], text: 'Mixed nope' }),
+        (err) => err.code === 'UNREGISTERED' && err.status === 403
+      );
+      assert.throws(
+        () => store.sendMessage(unregisteredCodex, { recipients: ['does-not-exist'], text: 'Probe nope' }),
+        (err) => err.code === 'UNREGISTERED' && err.status === 403
+      );
+      assert.throws(
+        () => store.sendMessage(unregisteredCodex, { broadcast: true, text: 'Broadcast nope' }),
+        (err) => err.code === 'UNREGISTERED' && err.status === 403
+      );
+      assert.throws(
+        () => store.sendMessage(unregisteredCodex, { replyTo: sent.messageId, recipients: ['bug-intake'], text: 'Reply nope' }),
+        (err) => err.code === 'UNREGISTERED' && err.status === 403
+      );
+      assert.throws(
+        () => store.sendMessage(unregisteredCodex, { space: 'ops', recipients: ['bug-intake'], text: 'Space nope' }),
+        (err) => err.code === 'UNREGISTERED' && err.status === 403
+      );
+
+      // 3. Deregistered sender can still reach open-intake handle (with deregistered footer), while non-opted-in returns 403 DEREGISTERED
+      store.register(deregisteredSender, { handle: 'old-mgr', description: 'Former manager.', allowUnregisteredSenders: true });
+      store.unregister(deregisteredSender);
+      const fromDereg = store.sendMessage(deregisteredSender, { recipients: ['bug-intake'], text: 'Post-unregister bug' });
+      assert.equal(fromDereg.senderMeta.senderStatus, 'deregistered');
+      assert.equal(fromDereg.senderMeta.lastHandle, 'old-mgr');
+      const deregClaim = store.claimDeliveries({ routeKinds: ['pull-antigravity'], owner: 'test-sidecar', limit: 5 });
+      assert.ok(deregClaim[0].wakeText.includes('Sender is deregistered; fire-and-forget delivery — replyTo is unavailable.'));
+      assert.throws(
+        () => store.sendMessage(deregisteredSender, { recipients: ['normal-mgr'], text: 'Blocked' }),
+        (err) => err.code === 'DEREGISTERED' && err.status === 403
+      );
+      // Re-registering after unregister starts with allowUnregisteredSenders: false
+      const reRegAfterUnreg = store.register(deregisteredSender, { handle: 'old-mgr', description: 'Back again.' });
+      assert.equal(reRegAfterUnreg.agent.allowUnregisteredSenders, false);
+
+      // 4. Explicit toggle off on same session blocks unregistered senders immediately
+      const toggledOff = store.register(intake, { handle: 'bug-intake', allowUnregisteredSenders: false });
+      assert.equal(toggledOff.agent.allowUnregisteredSenders, false);
+      assert.throws(
+        () => store.sendMessage(unregisteredCodex, { recipients: ['bug-intake'], text: 'Blocked after toggle off' }),
+        (err) => err.code === 'UNREGISTERED' && err.status === 403
+      );
+
+      // 5. Re-enable, then verify takeover does NOT inherit allowUnregisteredSenders AND displaced sender is labeled 'displaced'
+      store.register(intake, { handle: 'bug-intake', allowUnregisteredSenders: true });
+      const replacement = { vendor: 'opencode', nativeId: 'ses_replacement' };
+      const took = store.register(replacement, {
+        handle: 'bug-intake',
+        description: 'Replacement owner without open intake.',
+        takeover: true,
+      });
+      assert.equal(took.agent.allowUnregisteredSenders, false);
+      assert.throws(
+        () => store.sendMessage(unregisteredCodex, { recipients: ['bug-intake'], text: 'Blocked after takeover' }),
+        (err) => err.code === 'UNREGISTERED' && err.status === 403
+      );
+
+      // Displaced sender (intake) sending to an open-intake handle (replacement after opting in) gets senderStatus: 'displaced'
+      store.register(replacement, { handle: 'bug-intake', allowUnregisteredSenders: true });
+      const fromDisplaced = store.sendMessage(intake, { recipients: ['bug-intake'], text: 'Report from displaced session' });
+      assert.equal(fromDisplaced.senderMeta.senderStatus, 'displaced');
+      assert.equal(fromDisplaced.senderMeta.lastHandle, 'bug-intake');
+      const dispClaim = store.claimDeliveries({ routeKinds: ['push-io-or-opencode'], owner: 'test-push', limit: 5 });
+      const dispWake = dispClaim.find((c) => c.messageId === fromDisplaced.messageId).wakeText;
+      assert.ok(dispWake.includes('displaced, formerly bug-intake'));
+      assert.ok(dispWake.includes('Sender has no active handle (displaced)'));
+    } finally {
+      store.close();
+    }
+  });
 });

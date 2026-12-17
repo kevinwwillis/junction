@@ -55,8 +55,11 @@ describe('Phonebook schema, migration, search, unregister, and platform auto-det
     assert.equal(ses.platform, 'Antigravity Desktop');
     assert.equal(ses.lastHandle, 'legacy-manager');
     assert.equal(ses.status, 'active');
+    assert.equal(ses.allowUnregisteredSenders, false);
     assert.deepEqual(ses.tags, []);
     assert.deepEqual(ses.ownedRepos, []);
+    const msgCols = new Set(store.db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name));
+    assert.equal(msgCols.has('sender_meta_json'), true);
   });
 
   it('enforces initial description, preserves fields on partial re-register, auto-detects all 7 platforms, searches via query, and supports unregister with tombstone hints', () => {
