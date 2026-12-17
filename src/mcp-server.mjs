@@ -9,7 +9,7 @@ export const JUNCTION_V2_INSTRUCTIONS = [
   'Junction is a local cross-vendor, cross-project agent Phonebook and messaging hub (Antigravity, Claude Code, OpenCode, Codex) with automatic idle wake.',
   'Standing project/topic managers register once with `register` using a `<domain>-<role>` handle (not a bare repo name), a pure job-title `displayName` (no vendor suffix; `platform` is auto-detected), `ownedRepos`, `tags`, and a 1-2 sentence `description` ("Manages <scope>. Contact me for <requests>.").',
   'Subagents and throwaway chats do not register.',
-  'Use `list_agents` (with optional `query`) to discover peers; `send_message` wakes idle recipients automatically (full text inline <1,500 chars; doorbell + `read_messages` >=1,500 chars up to 64 KB); call `ack_message` after reading and never poll `read_receipt` in a loop.',
+  'Use `list_agents` (compact index by default; pass multi-word `query` for filtered results with full descriptions, or `verbose: true` for diagnostics) to discover peers; `send_message` wakes idle recipients automatically (full text inline <1,500 chars; doorbell + `read_messages` >=1,500 chars up to 64 KB); call `ack_message` after reading and never poll `read_receipt` in a loop.',
   'You cannot message an unregistered session — if a peer is not in `list_agents`, ask the user to have that agent register first.',
   'Pass `takeover: true` only when intentionally replacing an active owner (transfers their unread messages for that handle to you); call `unregister` when stepping down.',
   'Hit a bug, friction, or missing feature in Junction? Call `feedback` (works even if unregistered) to send bug reports or feature requests directly to `junction-manager`.',
@@ -83,12 +83,13 @@ export const JUNCTION_V2_TOOLS = [
   ),
   toolDef(
     'list_agents',
-    'Browse or search the Junction Phonebook. By default returns active agents first, followed by dormant agents (silent >7d but still wakeable by direct message), with platform, sessionTitle, tags, ownedRepos, unreadCount, registeredAt, and lastContactAgo.',
+    'Browse or search the Junction Phonebook. Returns a compact index by default (handle, displayName, status, tags, ownedRepos; active first, then dormant) to save context tokens. Pass query (space-separated keywords, all must match) to filter and include full description and platform; pass verbose: true for full diagnostic metadata (sessionKey, routeKind, sessionTitle, unreadCount, registeredAt, lastSeenAt, lastContactAgo, spaces, and you.meta).',
     {
       space: { type: 'string', description: 'Optional space ID to filter by.' },
-      query: { type: 'string', description: 'Optional case-insensitive substring search across handle, displayName, description, tags, ownedRepos, platform, and sessionTitle.' },
+      query: { type: 'string', description: 'Optional case-insensitive multi-word search (space-separated tokens, all must match across handle, displayName, description, tags, ownedRepos, platform, and sessionTitle). Matching agents include full description and platform.' },
       includeInactive: { type: 'boolean', description: 'Also include offline and deregistered sessions.' },
       includeUnnamed: { type: 'boolean', description: 'Include sessions whose handle was displaced by a takeover.' },
+      verbose: { type: 'boolean', description: 'Return full diagnostic metadata per agent (sessionKey, routeKind, sessionTitle, unreadCount, timestamps, spaces, full you.meta). Defaults to false (compact index).' },
     }
   ),
   toolDef(
@@ -414,14 +415,14 @@ export function createJunctionMcpServer({
         fetchImpl,
       });
       return {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(result) }],
       };
     } catch (error) {
       const code = error instanceof JunctionError ? error.code : 'INTERNAL_ERROR';
       const message = error instanceof Error ? error.message : String(error);
       return {
         isError: true,
-        content: [{ type: 'text', text: JSON.stringify({ error: { code, message } }, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify({ error: { code, message } }) }],
       };
     }
   });

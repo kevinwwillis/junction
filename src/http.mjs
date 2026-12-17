@@ -72,10 +72,12 @@ export function createJunctionHttpServer(store, { token, log = () => {} } = {}) 
         const space = url.searchParams.get('space') || undefined;
         const query = url.searchParams.get('query') || undefined;
         const includeInactive = url.searchParams.get('includeInactive') === 'true' ? true : undefined;
+        const verbose = url.searchParams.get('verbose') === 'false' ? false : true;
         const args = {
           ...(space ? { space } : {}),
           ...(query ? { query } : {}),
           ...(includeInactive ? { includeInactive } : {}),
+          verbose,
         };
         return sendJson(res, 200, store.listAgents(null, args));
       }

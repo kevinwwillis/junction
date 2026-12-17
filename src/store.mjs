@@ -408,6 +408,30 @@ export class JunctionStore {
     return base;
   }
 
+  #formatCompactSelf(row) {
+    if (!row) return null;
+    const unreadCount = this.#unreadCount(row.session_key);
+    return {
+      handle: row.handle,
+      status: row.status || 'active',
+      ...(unreadCount > 0 ? { unreadCount } : {}),
+    };
+  }
+
+  #formatCompactAgent(agent, { includeDescription = false } = {}) {
+    return {
+      handle: agent.handle,
+      ...(agent.handle === null ? { sessionKey: agent.sessionKey, lastHandle: agent.lastHandle } : {}),
+      ...(agent.displayName ? { displayName: agent.displayName } : {}),
+      status: agent.status,
+      ...(includeDescription ? { platform: agent.platform } : {}),
+      ...(agent.tags.length > 0 ? { tags: agent.tags } : {}),
+      ...(agent.ownedRepos.length > 0 ? { ownedRepos: agent.ownedRepos } : {}),
+      ...(agent.allowUnregisteredSenders ? { allowUnregisteredSenders: true } : {}),
+      ...(includeDescription && agent.description ? { description: agent.description } : {}),
+    };
+  }
+
   #sessionRow(sessionKey, nowMs = Date.now()) {
     const row = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(sessionKey);
     return this.#formatSessionRow(row, { includeMeta: true, nowMs });
@@ -808,12 +832,14 @@ export class JunctionStore {
   }
 
   listAgents(caller, args = {}) {
-    requirePlainObject(args, ['space', 'query', 'includeInactive', 'includeUnnamed']);
+    requirePlainObject(args, ['space', 'query', 'includeInactive', 'includeUnnamed', 'verbose']);
     if (caller) this.syncCallerMeta(caller);
     const space = args.space !== undefined ? requireSlug(args.space, 'space') : null;
     const query = args.query !== undefined ? requireString(args.query, 'query', { min: 1, max: 200 }).toLowerCase() : null;
+    const queryTokens = query ? query.split(/\s+/).filter(Boolean) : [];
     const includeInactive = requireOptionalBoolean(args.includeInactive, false, 'includeInactive');
     const includeUnnamed = requireOptionalBoolean(args.includeUnnamed, false, 'includeUnnamed');
+    const verbose = requireOptionalBoolean(args.verbose, false, 'verbose');
 
     let rows;
     if (space) {
@@ -837,7 +863,7 @@ export class JunctionStore {
       })
       .map((r) => this.#formatSessionRow(r, { includeMeta: false, nowMs }))
       .filter((a) => {
-        if (!query) return true;
+        if (!queryTokens.length) return true;
         const haystack = [
           a.handle || '',
           a.lastHandle || '',
@@ -849,7 +875,7 @@ export class JunctionStore {
           ...a.tags,
           ...a.ownedRepos,
         ].join(' ').toLowerCase();
-        return haystack.includes(query);
+        return queryTokens.every((tok) => haystack.includes(tok));
       })
       .sort((a, b) => {
         const rankDiff = (STATUS_SORT_RANK[a.status] ?? 9) - (STATUS_SORT_RANK[b.status] ?? 9);
@@ -863,14 +889,28 @@ export class JunctionStore {
     const rawSelf = selfKey ? this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(selfKey) : null;
     const deregisteredHint = this.#buildDeregisteredHint(rawSelf);
 
+    if (verbose) {
+      return {
+        you: rawSelf ? this.#formatSessionRow(rawSelf, { includeMeta: true, nowMs }) : null,
+        ...(deregisteredHint ? { deregisteredHint } : {}),
+        space: space || 'all',
+        ...(query ? { query } : {}),
+        spaces: this.listSpaces(),
+        agents,
+        observedAt: new Date(nowMs).toISOString(),
+      };
+    }
+
+    const includeDescription = Boolean(query);
+    const compactAgents = agents.map((a) => this.#formatCompactAgent(a, { includeDescription }));
     return {
-      you: rawSelf ? this.#formatSessionRow(rawSelf, { includeMeta: true, nowMs }) : null,
+      you: this.#formatCompactSelf(rawSelf),
       ...(deregisteredHint ? { deregisteredHint } : {}),
-      space: space || 'all',
+      ...(space ? { space } : {}),
       ...(query ? { query } : {}),
-      spaces: this.listSpaces(),
-      agents,
-      observedAt: new Date(nowMs).toISOString(),
+      spaces: this.listSpaces().map((s) => s.id),
+      count: compactAgents.length,
+      agents: compactAgents,
     };
   }
 

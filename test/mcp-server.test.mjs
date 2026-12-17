@@ -124,10 +124,43 @@ describe('MCP server identity resolution and live MCP transport', () => {
     assert.equal(regA.isError, undefined);
     const regB = await client.callTool({
       name: 'register',
-      arguments: { handle: 'io-manager', displayName: 'IO Manager', description: 'Manages IO Production. Contact me for IO issues.' },
+      arguments: { handle: 'io-manager', displayName: 'IO Manager', description: 'Manages IO Production. Contact me for IO issues.', allowUnregisteredSenders: true },
       _meta: ocMeta,
     });
     assert.equal(regB.isError, undefined);
+
+    // list_agents returns minified JSON compact index by default, descriptions on query, and full diagnostics on verbose: true
+    const listCompactRaw = await client.callTool({ name: 'list_agents', arguments: {}, _meta: agyMeta });
+    assert.equal(listCompactRaw.isError, undefined);
+    assert.equal(listCompactRaw.content[0].text.includes('\n'), false, 'MCP tool JSON should be minified');
+    const listCompact = JSON.parse(listCompactRaw.content[0].text);
+    assert.equal(listCompact.count, 2);
+    assert.deepEqual(listCompact.you, { handle: 'junction-manager', status: 'active' });
+    const ioCompact = listCompact.agents.find((a) => a.handle === 'io-manager');
+    assert.equal(ioCompact.description, undefined);
+    assert.equal(ioCompact.allowUnregisteredSenders, true);
+    const juncCompact = listCompact.agents.find((a) => a.handle === 'junction-manager');
+    assert.equal(juncCompact.allowUnregisteredSenders, undefined);
+
+    const listQueriedRaw = await client.callTool({ name: 'list_agents', arguments: { query: 'io production' }, _meta: agyMeta });
+    const listQueried = JSON.parse(listQueriedRaw.content[0].text);
+    assert.deepEqual(listQueried.agents.map((a) => a.handle), ['io-manager']);
+    assert.match(listQueried.agents[0].description, /IO Production/);
+    assert.ok(listQueried.agents[0].platform);
+
+    const listVerboseRaw = await client.callTool({ name: 'list_agents', arguments: { verbose: true }, _meta: agyMeta });
+    const listVerbose = JSON.parse(listVerboseRaw.content[0].text);
+    assert.ok(listVerbose.observedAt);
+    assert.ok(listVerbose.you.meta);
+    assert.ok(listVerbose.agents[0].sessionKey);
+
+    // HTTP GET /api/agents defaults to verbose: true for diagnostics/dashboards and supports ?verbose=false
+    const httpFull = await (await fetch(`${url}/api/agents`, { headers: { authorization: `Bearer ${token}` } })).json();
+    assert.ok(httpFull.observedAt);
+    assert.ok(httpFull.agents[0].sessionKey);
+    const httpCompact = await (await fetch(`${url}/api/agents?verbose=false`, { headers: { authorization: `Bearer ${token}` } })).json();
+    assert.equal(httpCompact.observedAt, undefined);
+    assert.equal(httpCompact.agents[0].sessionKey, undefined);
 
     const sentRaw = await client.callTool({
       name: 'send_message',

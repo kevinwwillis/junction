@@ -133,10 +133,53 @@ describe('Phonebook schema, migration, search, unregister, and platform auto-det
       ownedRepos: ['~/projects/gateway'],
     });
 
-    // Query search matches tags, ownedRepos, description, displayName
-    assert.deepEqual(store.listAgents(ioCaller, { query: 'batch' }).agents.map((a) => a.handle), ['compute-manager']);
+    // Unfiltered list_agents returns compact index by default (omits description/platform/diagnostics)
+    const compactAll = store.listAgents(ioCaller, {});
+    assert.equal(compactAll.count, 2);
+    assert.deepEqual(compactAll.spaces, ['general', 'infra']);
+    assert.deepEqual(compactAll.you, { handle: 'io-manager', status: 'active' });
+    assert.equal(compactAll.observedAt, undefined);
+    const compactCompute = compactAll.agents.find((a) => a.handle === 'compute-manager');
+    assert.equal(compactCompute.displayName, 'Compute & Cloud GPU Manager');
+    assert.deepEqual(compactCompute.tags, ['cloud', 'gpu', 'batch']);
+    assert.deepEqual(compactCompute.ownedRepos, ['~/projects/compute-tools', '~/projects/job-runner']);
+    assert.equal(compactCompute.description, undefined);
+    assert.equal(compactCompute.platform, undefined);
+    assert.equal(compactCompute.sessionKey, undefined);
+    assert.equal(compactCompute.routeKind, undefined);
+
+    // Query search matches tags, ownedRepos, description, displayName with multi-word AND matching and includes description + platform
+    const byBatch = store.listAgents(ioCaller, { query: 'batch' });
+    assert.deepEqual(byBatch.agents.map((a) => a.handle), ['compute-manager']);
+    assert.match(byBatch.agents[0].description, /cloud GPU/);
+    assert.equal(byBatch.agents[0].platform, 'Antigravity Desktop');
+    assert.equal(byBatch.agents[0].sessionKey, undefined);
+
+    // Multi-word AND query matches tokens in any order across fields (e.g. "io manager" -> "io-manager", "batch gpu" -> compute-manager)
+    assert.deepEqual(store.listAgents(ioCaller, { query: 'io manager' }).agents.map((a) => a.handle), ['io-manager']);
+    assert.deepEqual(store.listAgents(ioCaller, { query: 'batch   cloud' }).agents.map((a) => a.handle), ['compute-manager']);
+    assert.deepEqual(store.listAgents(ioCaller, { query: 'batch gateway' }).agents, []);
     assert.deepEqual(store.listAgents(ioCaller, { query: 'projects/gateway' }).agents.map((a) => a.handle), ['io-manager']);
     assert.deepEqual(store.listAgents(ioCaller, { query: 'nonexistent-xyz' }).agents, []);
+
+    // verbose: true returns full 19-field diagnostic payload + full you.meta + space objects + observedAt
+    const verboseAll = store.listAgents(ioCaller, { verbose: true });
+    assert.ok(verboseAll.observedAt);
+    assert.equal(typeof verboseAll.spaces[0], 'object');
+    assert.equal(verboseAll.you.sessionKey, 'claude-code:22222222-2222-2222-2222-222222222222');
+    assert.ok(verboseAll.you.meta && typeof verboseAll.you.meta === 'object');
+    const verboseCompute = verboseAll.agents.find((a) => a.handle === 'compute-manager');
+    assert.equal(verboseCompute.sessionKey, 'antigravity:11111111-1111-1111-1111-111111111111');
+    assert.equal(verboseCompute.routeKind, 'pull-antigravity');
+    assert.match(verboseCompute.description, /cloud GPU/);
+    assert.ok(verboseCompute.registeredAt);
+    assert.ok(verboseCompute.lastContactAgo);
+
+    // Non-boolean verbose is rejected cleanly
+    assert.throws(
+      () => store.listAgents(ioCaller, { verbose: 'true' }),
+      (err) => err.code === 'INVALID_ARGUMENT'
+    );
 
     // Unregister clears handle + space_members and creates tombstone with hint (never auto-reclaims)
     const unreg = store.unregister(computeCaller);
@@ -152,6 +195,13 @@ describe('Phonebook schema, migration, search, unregister, and platform auto-det
     assert.equal(afterList.deregisteredHint.handleStatus, 'available');
     assert.equal(afterList.deregisteredHint.lastHandle, 'compute-manager');
     assert.equal(store.getSession(computeCaller.vendor + ':' + computeCaller.nativeId).status, 'deregistered');
+
+    // Compact includeInactive preserves sessionKey + lastHandle for unnamed/deregistered rows
+    const withInactive = store.listAgents(ioCaller, { includeInactive: true });
+    const deregRow = withInactive.agents.find((a) => a.status === 'deregistered');
+    assert.equal(deregRow.handle, null);
+    assert.equal(deregRow.sessionKey, 'antigravity:11111111-1111-1111-1111-111111111111');
+    assert.equal(deregRow.lastHandle, 'compute-manager');
 
     // Tombstoned session calling send_message or manage_space gets DEREGISTERED 403
     assert.throws(
