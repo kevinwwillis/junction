@@ -33,6 +33,7 @@ export const VALID_ROUTE_KINDS = new Set([
 ]);
 export const MAX_MESSAGE_BYTES = 65536;
 export const MAX_FEEDBACK_DETAILS_BYTES = 8192;
+export const MAX_RECEIPT_BATCH = 100;
 export const DEFAULT_LEASE_MS = 60_000;
 export const MAX_PULL_DELIVERY_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const DEFAULT_DORMANT_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 1 week (7 days)
@@ -320,6 +321,9 @@ export class JunctionStore {
         error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        sent_at TEXT,
+        delivered_at TEXT,
+        read_at TEXT,
         acked_at TEXT,
         UNIQUE (message_id, recipient_session_key)
       );
@@ -350,6 +354,15 @@ export class JunctionStore {
     }
     if (!delCols.has('recipient_meta_json')) {
       this.db.exec('ALTER TABLE deliveries ADD COLUMN recipient_meta_json TEXT');
+    }
+    if (!delCols.has('sent_at')) {
+      this.db.exec('ALTER TABLE deliveries ADD COLUMN sent_at TEXT');
+    }
+    if (!delCols.has('delivered_at')) {
+      this.db.exec('ALTER TABLE deliveries ADD COLUMN delivered_at TEXT');
+    }
+    if (!delCols.has('read_at')) {
+      this.db.exec('ALTER TABLE deliveries ADD COLUMN read_at TEXT');
     }
 
     const sesCols = new Set(this.db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name));
@@ -1247,7 +1260,7 @@ export class JunctionStore {
     if (args.messageId !== undefined) {
       const messageId = requireString(args.messageId, 'messageId');
       rows = this.db.prepare(`
-        SELECT d.id AS delivery_id, d.state, d.acked_at, d.created_at AS delivered_created_at,
+        SELECT d.id AS delivery_id, d.state, d.read_at, d.acked_at, d.created_at AS delivered_created_at,
                m.id AS message_id, m.sender_handle, m.sender_session_key, m.sender_meta_json, m.space, m.reply_to, m.broadcast, m.text, m.created_at
         FROM deliveries d
         JOIN messages m ON m.id = d.message_id
@@ -1265,7 +1278,7 @@ export class JunctionStore {
       }
       params.push(limit);
       rows = this.db.prepare(`
-        SELECT d.id AS delivery_id, d.state, d.acked_at, d.created_at AS delivered_created_at,
+        SELECT d.id AS delivery_id, d.state, d.read_at, d.acked_at, d.created_at AS delivered_created_at,
                m.id AS message_id, m.sender_handle, m.sender_session_key, m.sender_meta_json, m.space, m.reply_to, m.broadcast, m.text, m.created_at
         FROM deliveries d
         JOIN messages m ON m.id = d.message_id
@@ -1275,23 +1288,32 @@ export class JunctionStore {
       `).all(...params);
     }
 
-    if (markAck && rows.length > 0) {
+    const needsReadStamp = rows.some((r) => !r.read_at);
+    const needsAck = markAck && rows.some((r) => r.state !== 'acknowledged');
+    if (rows.length > 0 && (needsReadStamp || needsAck)) {
       const now = new Date().toISOString();
       this.transaction(() => {
         for (const r of rows) {
-          if (r.state !== 'acknowledged') {
+          if (markAck && r.state !== 'acknowledged') {
             this.db.prepare(`
               UPDATE deliveries
-              SET state = 'acknowledged', acked_at = ?, updated_at = ?,
+              SET state = 'acknowledged', read_at = COALESCE(read_at, ?), acked_at = ?, updated_at = ?,
                   lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL
               WHERE id = ?
-            `).run(now, now, r.delivery_id);
+            `).run(now, now, now, r.delivery_id);
             r.state = 'acknowledged';
+            r.read_at = r.read_at || now;
             r.acked_at = now;
+          } else if (!r.read_at) {
+            this.db.prepare('UPDATE deliveries SET read_at = COALESCE(read_at, ?) WHERE id = ?')
+              .run(now, r.delivery_id);
+            r.read_at = now;
           }
         }
       });
-      this.events.emit('change');
+      if (needsAck) {
+        this.events.emit('change');
+      }
     }
 
     return {
@@ -1310,6 +1332,7 @@ export class JunctionStore {
           text: r.text,
           state: r.state,
           createdAt: r.created_at,
+          readAt: r.read_at ?? null,
           ackedAt: r.acked_at,
         };
       }),
@@ -1402,9 +1425,100 @@ export class JunctionStore {
         attempt: d.attempt,
         evidence: d.evidence ? JSON.parse(d.evidence) : null,
         error: d.error,
-        ackedAt: d.acked_at,
+        queuedAt: d.created_at,
+        sentAt: d.sent_at ?? null,
+        deliveredAt: d.delivered_at ?? null,
+        readAt: d.read_at ?? null,
+        ackedAt: d.acked_at ?? null,
         updatedAt: d.updated_at,
       })),
+    };
+  }
+
+  /**
+   * Read-only batch delivery receipt lookup for local loopback proxies/dashboards.
+   * Returns only delivery lifecycle states and timestamps — never message body text
+   * or internal delivery evidence/paths.
+   */
+  getReceiptsBatch(rawMessageIds) {
+    requireThat(
+      Array.isArray(rawMessageIds) && rawMessageIds.length >= 1 && rawMessageIds.length <= MAX_RECEIPT_BATCH,
+      `messageIds must contain 1..${MAX_RECEIPT_BATCH} message IDs`
+    );
+    const uniqueIds = [];
+    const seen = new Set();
+    for (const rawId of rawMessageIds) {
+      const id = requireString(rawId, 'messageId', { min: 1, max: 200 });
+      if (!seen.has(id)) {
+        seen.add(id);
+        uniqueIds.push(id);
+      }
+    }
+
+    this.reclaimExpiredLeases();
+    const placeholders = uniqueIds.map(() => '?').join(',');
+    const messageRows = this.db.prepare(`
+      SELECT id, space, sender_handle, reply_to, broadcast, created_at
+      FROM messages
+      WHERE id IN (${placeholders})
+    `).all(...uniqueIds);
+
+    const deliveryRows = this.db.prepare(`
+      SELECT id, message_id, recipient_handle, recipient_session_key, vendor, route_kind,
+             state, attempt, created_at, sent_at, delivered_at, read_at, acked_at, updated_at
+      FROM deliveries
+      WHERE message_id IN (${placeholders})
+      ORDER BY message_id ASC, recipient_handle ASC, id ASC
+    `).all(...uniqueIds);
+
+    const deliveriesByMessage = new Map();
+    for (const d of deliveryRows) {
+      let list = deliveriesByMessage.get(d.message_id);
+      if (!list) {
+        list = [];
+        deliveriesByMessage.set(d.message_id, list);
+      }
+      list.push({
+        deliveryId: d.id,
+        recipient: d.recipient_handle,
+        recipientSessionKey: d.recipient_session_key,
+        vendor: d.vendor,
+        routeKind: d.route_kind,
+        state: d.state,
+        attempt: d.attempt,
+        queuedAt: d.created_at,
+        sentAt: d.sent_at ?? null,
+        deliveredAt: d.delivered_at ?? null,
+        readAt: d.read_at ?? null,
+        ackedAt: d.acked_at ?? null,
+        updatedAt: d.updated_at,
+      });
+    }
+
+    const msgById = new Map(messageRows.map((m) => [m.id, m]));
+    const receipts = {};
+    const missing = [];
+    for (const id of uniqueIds) {
+      const m = msgById.get(id);
+      if (!m) {
+        missing.push(id);
+        continue;
+      }
+      receipts[id] = {
+        messageId: m.id,
+        space: m.space,
+        sender: m.sender_handle,
+        replyTo: m.reply_to,
+        broadcast: Boolean(m.broadcast),
+        createdAt: m.created_at,
+        deliveries: deliveriesByMessage.get(id) || [],
+      };
+    }
+
+    return {
+      receipts,
+      missing,
+      observedAt: new Date().toISOString(),
     };
   }
 
@@ -1960,14 +2074,23 @@ export class JunctionStore {
         ? nowMs + boundedRetryMs
         : 0;
       const mergedEvidence = evidence ? JSON.stringify(evidence) : row.evidence;
+      const nextSentAt = (outcome === 'sent' || outcome === 'delivered')
+        ? (row.sent_at || nowIso)
+        : row.sent_at;
+      const nextDeliveredAt = outcome === 'delivered'
+        ? (row.delivered_at || nowIso)
+        : row.delivered_at;
 
       this.db.prepare(`
         UPDATE deliveries
         SET state = ?, route_kind = ?, attempt = ?, retry_at = ?,
             lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL,
-            evidence = ?, error = ?, updated_at = ?
+            evidence = ?, error = ?, sent_at = ?, delivered_at = ?, updated_at = ?
         WHERE id = ?
-      `).run(outcome, nextRoute, nextAttempt, nextRetryAt, mergedEvidence, boundedError, nowIso, deliveryId);
+      `).run(
+        outcome, nextRoute, nextAttempt, nextRetryAt,
+        mergedEvidence, boundedError, nextSentAt ?? null, nextDeliveredAt ?? null, nowIso, deliveryId
+      );
 
       return { deliveryId, state: outcome, routeKind: nextRoute, attempt: nextAttempt };
     });

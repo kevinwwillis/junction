@@ -82,6 +82,27 @@ export function createJunctionHttpServer(store, { token, log = () => {} } = {}) 
         return sendJson(res, 200, store.listAgents(null, args));
       }
 
+      if (req.method === 'GET' && path === '/api/receipts') {
+        const rawParams = url.searchParams.getAll('messageIds');
+        requireThat(rawParams.length > 0, 'messageIds query parameter is required');
+        const messageIds = [];
+        for (const param of rawParams) {
+          for (const part of param.split(',')) {
+            const trimmed = part.trim();
+            requireThat(trimmed.length > 0, 'messageIds must not contain empty entries');
+            messageIds.push(trimmed);
+          }
+        }
+        const batch = store.getReceiptsBatch(messageIds);
+        log({
+          event: 'receipts.batch',
+          requested: messageIds.length,
+          found: Object.keys(batch.receipts).length,
+          durationMs: Math.round(performance.now() - started),
+        });
+        return sendJson(res, 200, batch);
+      }
+
       if (req.method === 'GET' && path === '/api/liveness/antigravity') {
         const appDataDir = requireString(url.searchParams.get('appDataDir'), 'appDataDir', { min: 1, max: 500 });
         const sessions = store.listSessionsForLiveness({ vendor: 'antigravity', appDataDir });
