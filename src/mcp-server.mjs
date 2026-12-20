@@ -186,6 +186,19 @@ export function isIoGatewayEnv(env = process.env) {
   );
 }
 
+function extractIoGatewayContext(env = process.env) {
+  if (!isIoGatewayEnv(env)) {
+    return { ioGateway: false, ioTitle: null, ioChatId: null };
+  }
+  const ioTitle = typeof env?.IO_GATEWAY_SESSION_TITLE === 'string' && env.IO_GATEWAY_SESSION_TITLE.trim()
+    ? env.IO_GATEWAY_SESSION_TITLE.trim().slice(0, 200)
+    : null;
+  const ioChatId = typeof env?.IO_GATEWAY_CHAT_ID === 'string' && env.IO_GATEWAY_CHAT_ID.trim()
+    ? env.IO_GATEWAY_CHAT_ID.trim().slice(0, 128)
+    : null;
+  return { ioGateway: true, ioTitle, ioChatId };
+}
+
 function extractCodexThreadId(meta) {
   const candidates = [];
   for (const key of ['openai/threadId', 'openai/thread_id', 'codexThreadId', 'codex_thread_id', 'threadId', 'thread_id']) {
@@ -255,12 +268,7 @@ export function resolveCallerIdentity(
     const brainDir = dirname(agyArtifacts);
     const recordsDir = join(brainDir, agyRoot);
     const appDataDir = dirname(brainDir);
-    const ioGateway = isIoGatewayEnv(env);
-    const ioTitle = ioGateway
-      && typeof env?.IO_GATEWAY_SESSION_TITLE === 'string'
-      && env.IO_GATEWAY_SESSION_TITLE.trim()
-      ? env.IO_GATEWAY_SESSION_TITLE.trim().slice(0, 200)
-      : null;
+    const { ioGateway, ioTitle, ioChatId } = extractIoGatewayContext(env);
     return {
       vendor: 'antigravity',
       nativeId: agyRoot,
@@ -271,6 +279,7 @@ export function resolveCallerIdentity(
         collapsedSubagent: agyChat !== agyRoot,
         ioGateway,
         ...(ioTitle ? { sessionTitle: ioTitle } : {}),
+        ...(ioChatId ? { ioChatId } : {}),
       },
     };
   }
@@ -278,10 +287,15 @@ export function resolveCallerIdentity(
   // 2. OpenCode (standalone or IO OpenCode): supplies _meta["ai.opencode/sessionID"].
   const ocSession = m['ai.opencode/sessionID'];
   if (typeof ocSession === 'string' && ocSession.trim()) {
+    const { ioGateway, ioTitle, ioChatId } = extractIoGatewayContext(env);
     return {
       vendor: 'opencode',
       nativeId: ocSession.trim(),
-      meta: {},
+      meta: {
+        ...(ioGateway ? { ioGateway: true } : {}),
+        ...(ioTitle ? { sessionTitle: ioTitle } : {}),
+        ...(ioChatId ? { ioChatId } : {}),
+      },
     };
   }
 
@@ -300,12 +314,16 @@ export function resolveCallerIdentity(
         403
       );
     }
+    const ioCtx = extractIoGatewayContext(env);
+    const ioGateway = Boolean(resolved.ioGateway || ioCtx.ioGateway);
     return {
       vendor: 'claude-code',
       nativeId: resolved.sessionId,
       meta: {
-        ioGateway: resolved.ioGateway,
-        claudeDesktop: resolved.claudeDesktop,
+        ioGateway,
+        claudeDesktop: ioGateway ? false : resolved.claudeDesktop,
+        ...(ioGateway && ioCtx.ioTitle ? { sessionTitle: ioCtx.ioTitle } : {}),
+        ...(ioGateway && ioCtx.ioChatId ? { ioChatId: ioCtx.ioChatId } : {}),
       },
     };
   }
@@ -314,7 +332,7 @@ export function resolveCallerIdentity(
   // verifies executor-injected thread ID metadata (x-codex-turn-metadata / threadId / openai/threadId).
   const codexThreadId = extractCodexThreadId(m);
   if (codexThreadId) {
-    const ioGateway = isIoGatewayEnv(env);
+    const { ioGateway, ioTitle, ioChatId } = extractIoGatewayContext(env);
     const rawPipe = typeof env?.CODEX_APP_TOOLS_PIPE_PATH === 'string' ? env.CODEX_APP_TOOLS_PIPE_PATH.trim() : '';
     const callerHostId = typeof env?.CODEX_APP_TOOLS_CALLER_HOST_ID === 'string' && env.CODEX_APP_TOOLS_CALLER_HOST_ID.trim()
       ? env.CODEX_APP_TOOLS_CALLER_HOST_ID.trim()
@@ -327,11 +345,6 @@ export function resolveCallerIdentity(
       );
     }
     const codexApp = !ioGateway && Boolean(rawPipe) && (codexAppAvailable === null ? true : Boolean(codexAppAvailable));
-    const ioTitle = ioGateway
-      && typeof env?.IO_GATEWAY_SESSION_TITLE === 'string'
-      && env.IO_GATEWAY_SESSION_TITLE.trim()
-      ? env.IO_GATEWAY_SESSION_TITLE.trim().slice(0, 200)
-      : null;
     return {
       vendor: 'codex',
       nativeId: codexThreadId,
@@ -339,6 +352,7 @@ export function resolveCallerIdentity(
         ioGateway,
         codexApp,
         ...(ioTitle ? { sessionTitle: ioTitle } : {}),
+        ...(ioChatId ? { ioChatId } : {}),
       },
     };
   }

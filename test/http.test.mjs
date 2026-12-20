@@ -243,4 +243,181 @@ describe('Junction v2 HTTP server', () => {
       headers: { ...authHeaders, origin: 'https://evil.example' },
     })).status, 403);
   });
+
+  it('atomically rebinds sessions via POST /api/sessions/rebind and belt-and-suspenders ioChatId auto-rebind', async () => {
+    const { baseUrl, token, store } = await startServer();
+    const authHeaders = { authorization: `Bearer ${token}` };
+    const rpc = (method, caller, args) => fetch(`${baseUrl}/api/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ method, caller, args }),
+    });
+    const rebind = (payload) => fetch(`${baseUrl}/api/sessions/rebind`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders },
+      body: JSON.stringify(payload),
+    });
+
+    const agyLane = {
+      vendor: 'antigravity',
+      nativeId: '6254afea-30d6-4b1b-be51-c537afc8d648',
+      meta: {
+        recordsDir: '/home/k/.gemini/antigravity-cli/brain/6254afea-30d6-4b1b-be51-c537afc8d648',
+        appDataDir: '/home/k/.gemini/antigravity-cli',
+        ioGateway: true,
+        sessionTitle: 'IO Feature Onboarding',
+        ioChatId: 'io-chat-feature-1',
+      },
+    };
+    const claudeLane = {
+      vendor: 'claude-code',
+      nativeId: 'a8cd95c7-1513-49c9-a071-001a3f342a80',
+      meta: { ioGateway: true, claudeDesktop: false, sessionTitle: 'IO Feature Onboarding', ioChatId: 'io-chat-feature-1' },
+    };
+    const codexLane = {
+      vendor: 'codex',
+      nativeId: '01a285a3-1a5d-7071-8ec1-005fbe7b8792',
+      meta: { ioGateway: true, codexApp: false, sessionTitle: 'IO Feature Onboarding', ioChatId: 'io-chat-feature-1' },
+    };
+    const peer = { vendor: 'opencode', nativeId: 'ses_peer_rebind', meta: { ioGateway: true } };
+
+    // Unregistered chat rebind is a safe idempotent no-op
+    const noopRes = await rebind({
+      fromSessionKey: 'antigravity:6254afea-30d6-4b1b-be51-c537afc8d648',
+      to: { vendor: 'claude-code', nativeId: claudeLane.nativeId, meta: { ioGateway: true } },
+    });
+    assert.equal(noopRes.status, 200);
+    assert.equal((await noopRes.json()).rebound, false);
+
+    // Register io-feature-onboarding on Antigravity lane with full metadata + custom space + open intake
+    await rpc('register', agyLane, {
+      handle: 'io-feature-onboarding',
+      displayName: 'IO Feature Onboarding',
+      description: 'Triages IO feedback and feature requests.',
+      tags: ['io', 'onboarding', 'triage'],
+      ownedRepos: ['~/work/io'],
+      allowUnregisteredSenders: true,
+    });
+    await rpc('manage_space', agyLane, { action: 'create', space: 'io-ops' });
+    await rpc('register', peer, { handle: 'peer-mgr', description: 'Peer manager.', spaces: ['io-ops'] });
+    const origRegisteredAt = store.getSessionByHandle('io-feature-onboarding').registeredAt;
+
+    // Send 2 messages to io-feature-onboarding before switch: 1 delivered (unacked), 1 queued
+    const msgDelivered = await (await rpc('send_message', peer, {
+      recipients: ['io-feature-onboarding'],
+      space: 'io-ops',
+      text: 'Already delivered before switch',
+    })).json();
+    const claimed = await (await fetch(`${baseUrl}/api/deliveries/claim`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ routeKinds: ['push-io-antigravity'], owner: 'test', limit: 1 }),
+    })).json();
+    await fetch(`${baseUrl}/api/deliveries/complete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ deliveryId: claimed.deliveries[0].deliveryId, leaseId: claimed.deliveries[0].leaseId, outcome: 'delivered' }),
+    });
+    const msgQueued = await (await rpc('send_message', peer, {
+      recipients: ['io-feature-onboarding'],
+      text: 'Still queued during switch',
+    })).json();
+
+    // 1. Explicit gateway POST /api/sessions/rebind Antigravity -> Claude
+    const rebindRes = await rebind({
+      fromSessionKey: `antigravity:${agyLane.nativeId}`,
+      to: { vendor: 'claude-code', nativeId: claudeLane.nativeId, meta: { ioGateway: true } },
+      reason: 'io-model-switch',
+    });
+    assert.equal(rebindRes.status, 200);
+    const rb = await rebindRes.json();
+    assert.equal(rb.rebound, true);
+    assert.equal(rb.handle, 'io-feature-onboarding');
+    assert.equal(rb.retargetedDeliveries, 2);
+    assert.equal(rb.requeuedDeliveries, 1);
+    assert.equal(rb.agent.sessionKey, `claude-code:${claudeLane.nativeId}`);
+    assert.equal(rb.agent.platform, 'IO (Claude)');
+    assert.equal(rb.agent.routeKind, 'push-io-claude');
+    assert.equal(rb.agent.displayName, 'IO Feature Onboarding');
+    assert.equal(rb.agent.description, 'Triages IO feedback and feature requests.');
+    assert.deepEqual(rb.agent.tags, ['io', 'onboarding', 'triage']);
+    assert.deepEqual(rb.agent.ownedRepos, ['~/work/io']);
+    assert.equal(rb.agent.allowUnregisteredSenders, true);
+    assert.equal(rb.agent.registeredAt, origRegisteredAt);
+    assert.deepEqual(rb.agent.spaces, ['general', 'io-ops']);
+    assert.equal(rb.agent.meta.recordsDir, undefined, 'Must not leak Antigravity paths onto Claude session');
+    assert.equal(rb.agent.meta.ioChatId, 'io-chat-feature-1');
+
+    // Old Antigravity key is cleanly retired with NO self-takeover notice queued
+    const oldSession = store.getSession(`antigravity:${agyLane.nativeId}`);
+    assert.equal(oldSession.status, 'deregistered');
+    assert.equal(oldSession.handle, null);
+    assert.equal(oldSession.unreadCount, 0);
+
+    // Delivered message stayed 'delivered' (no duplicate wake spam) and ack_message from Claude succeeds!
+    const receiptDel = await (await rpc('read_receipt', peer, { messageId: msgDelivered.messageId })).json();
+    assert.equal(receiptDel.deliveries[0].state, 'delivered');
+    assert.equal(receiptDel.deliveries[0].recipientSessionKey, `claude-code:${claudeLane.nativeId}`);
+    assert.equal(receiptDel.deliveries[0].routeKind, 'push-io-claude');
+    const ackRes = await rpc('ack_message', claudeLane, { messageId: msgDelivered.messageId });
+    assert.equal(ackRes.status, 200);
+
+    // Queued message was retargeted & queued onto push-io-claude
+    const receiptQueued = await (await rpc('read_receipt', peer, { messageId: msgQueued.messageId })).json();
+    assert.equal(receiptQueued.deliveries[0].state, 'queued');
+    assert.equal(receiptQueued.deliveries[0].routeKind, 'push-io-claude');
+
+    // Claude lane can immediately send_message without re-registering
+    const claudeSend = await rpc('send_message', claudeLane, { recipients: ['peer-mgr'], text: 'Switched to Claude seamlessly!' });
+    assert.equal(claudeSend.status, 200);
+    assert.equal((await claudeSend.json()).sender, 'io-feature-onboarding');
+
+    // 2. Belt-and-suspenders ioChatId auto-rebind: Claude -> Codex without explicit HTTP rebind
+    const codexSend = await rpc('send_message', codexLane, { recipients: ['peer-mgr'], text: 'Now on Codex via auto-rebind!' });
+    assert.equal(codexSend.status, 200);
+    const codexSentBody = await codexSend.json();
+    assert.equal(codexSentBody.sender, 'io-feature-onboarding');
+    const codexRow = store.getSessionByHandle('io-feature-onboarding');
+    assert.equal(codexRow.sessionKey, `codex:${codexLane.nativeId}`);
+    assert.equal(codexRow.platform, 'IO (Codex)');
+    assert.equal(codexRow.routeKind, 'push-io-codex');
+    assert.equal(codexRow.displayName, 'IO Feature Onboarding');
+    assert.deepEqual(codexRow.tags, ['io', 'onboarding', 'triage']);
+
+    // 3. Rebind back to original Antigravity session ID restores its recordsDir without conflict
+    const backRes = await rebind({
+      from: { vendor: 'codex', nativeId: codexLane.nativeId },
+      to: { vendor: 'antigravity', nativeId: agyLane.nativeId, meta: { ioGateway: true } },
+    });
+    assert.equal(backRes.status, 200);
+    const backBody = await backRes.json();
+    assert.equal(backBody.rebound, true);
+    assert.equal(backBody.agent.sessionKey, `antigravity:${agyLane.nativeId}`);
+    assert.equal(backBody.agent.meta.recordsDir, agyLane.meta.recordsDir);
+
+    // 4. 409 CONFLICT when target already owns a different active handle
+    const conflictRes = await rebind({
+      fromSessionKey: `antigravity:${agyLane.nativeId}`,
+      to: { vendor: 'opencode', nativeId: peer.nativeId, meta: { ioGateway: true } },
+    });
+    assert.equal(conflictRes.status, 409);
+
+    // 5. Validation & auth guards
+    assert.equal((await rebind({ to: { vendor: 'codex', nativeId: codexLane.nativeId } })).status, 400);
+    assert.equal((await rebind({
+      fromSessionKey: `antigravity:${agyLane.nativeId}`,
+      from: { vendor: 'antigravity', nativeId: agyLane.nativeId },
+      to: { vendor: 'codex', nativeId: codexLane.nativeId },
+    })).status, 400);
+    assert.equal((await fetch(`${baseUrl}/api/sessions/rebind`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ fromSessionKey: `antigravity:${agyLane.nativeId}`, to: { vendor: 'codex', nativeId: codexLane.nativeId } }),
+    })).status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/sessions/rebind`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders, origin: 'https://evil.example' },
+      body: JSON.stringify({ fromSessionKey: `antigravity:${agyLane.nativeId}`, to: { vendor: 'codex', nativeId: codexLane.nativeId } }),
+    })).status, 403);
+  });
 });

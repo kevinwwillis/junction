@@ -90,7 +90,7 @@ describe('Phonebook schema, migration, search, unregister, and platform auto-det
         CLAUDE_CODE_HOST_SESSION_ID: 'host-desktop-1',
       }
     );
-    const resolvedClaude = resolveCallerIdentity({ 'claudecode/toolUseId': 'tu_desk' }, { claudeBindings: bindings });
+    const resolvedClaude = resolveCallerIdentity({ 'claudecode/toolUseId': 'tu_desk' }, { claudeBindings: bindings, env: {} });
     assert.equal(resolvedClaude.meta.claudeDesktop, true);
     assert.equal(detectPlatform(resolvedClaude.vendor, resolvedClaude.meta), 'Claude Desktop');
 

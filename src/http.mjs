@@ -116,6 +116,21 @@ export function createJunctionHttpServer(store, { token, log = () => {} } = {}) 
         return sendJson(res, 200, summary);
       }
 
+      if (req.method === 'POST' && path === '/api/sessions/rebind') {
+        const body = requirePlainObject(await readJsonBody(req), ['fromSessionKey', 'from', 'to', 'reason']);
+        const result = store.rebindSession(body);
+        log({
+          event: 'session.rebind',
+          rebound: result.rebound,
+          reason: body.reason || result.reason || null,
+          handle: result.handle || null,
+          retargetedDeliveries: result.retargetedDeliveries,
+          requeuedDeliveries: result.requeuedDeliveries,
+          durationMs: Math.round(performance.now() - started),
+        });
+        return sendJson(res, 200, result);
+      }
+
       if (req.method === 'GET' && path === '/api/feedback') {
         const status = url.searchParams.get('status') || null;
         const limitRaw = url.searchParams.get('limit');

@@ -51,7 +51,7 @@ describe('MCP server identity resolution and live MCP transport', () => {
     assert.equal(caller.meta.ioGateway, false);
     assert.equal(caller.meta.sessionTitle, undefined);
 
-    // IO-hosted agy acp passes non-secret IO_GATEWAY_* env markers
+    // IO-hosted agy acp passes non-secret IO_GATEWAY_* env markers (including optional IO_GATEWAY_CHAT_ID)
     const ioCaller = resolveCallerIdentity(
       {
         'antigravity.google/conversation_id': rootId,
@@ -63,6 +63,7 @@ describe('MCP server identity resolution and live MCP transport', () => {
           IO_GATEWAY_NOTIFY_SOCKET: '/run/user/1000/io/production/notify.sock',
           IO_GATEWAY_CHANNEL: 'production',
           IO_GATEWAY_SESSION_TITLE: '  IO Agy Research Chat  ',
+          IO_GATEWAY_CHAT_ID: 'chat-io-1234',
         },
       }
     );
@@ -70,6 +71,44 @@ describe('MCP server identity resolution and live MCP transport', () => {
     assert.equal(ioCaller.nativeId, rootId);
     assert.equal(ioCaller.meta.ioGateway, true);
     assert.equal(ioCaller.meta.sessionTitle, 'IO Agy Research Chat');
+    assert.equal(ioCaller.meta.ioChatId, 'chat-io-1234');
+
+    // IO-hosted Claude inherits IO_GATEWAY_* markers even if hook DB recorded ioGateway=false
+    const ioClaude = resolveCallerIdentity(
+      { 'claudecode/toolUseId': 'tu-io-claude' },
+      {
+        claudeBindings: {
+          resolveCaller: () => ({ sessionId: rootId, ioGateway: false, claudeDesktop: true }),
+        },
+        env: {
+          IO_GATEWAY_NOTIFY_SOCKET: '/run/user/1000/io/production/notify.sock',
+          IO_GATEWAY_SESSION_TITLE: 'IO Feature Onboarding',
+          IO_GATEWAY_CHAT_ID: 'chat-io-1234',
+        },
+      }
+    );
+    assert.equal(ioClaude.vendor, 'claude-code');
+    assert.equal(ioClaude.nativeId, rootId);
+    assert.equal(ioClaude.meta.ioGateway, true);
+    assert.equal(ioClaude.meta.claudeDesktop, false);
+    assert.equal(ioClaude.meta.sessionTitle, 'IO Feature Onboarding');
+    assert.equal(ioClaude.meta.ioChatId, 'chat-io-1234');
+
+    // IO-hosted OpenCode also captures ioGateway + ioChatId + sessionTitle
+    const ioOc = resolveCallerIdentity(
+      { 'ai.opencode/sessionID': 'ses_io_oc_1' },
+      {
+        env: {
+          IO_GATEWAY_CHANNEL: 'production',
+          IO_GATEWAY_SESSION_TITLE: 'IO OpenCode Chat',
+          IO_GATEWAY_CHAT_ID: 'chat-io-5678',
+        },
+      }
+    );
+    assert.equal(ioOc.vendor, 'opencode');
+    assert.equal(ioOc.meta.ioGateway, true);
+    assert.equal(ioOc.meta.sessionTitle, 'IO OpenCode Chat');
+    assert.equal(ioOc.meta.ioChatId, 'chat-io-5678');
   });
 
   it('drives createJunctionMcpServer over InMemoryTransport end-to-end and rejects forged args.meta', async () => {

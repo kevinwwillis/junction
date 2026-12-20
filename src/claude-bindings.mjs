@@ -98,7 +98,11 @@ export class ClaudeBindingStore {
     const transcript = event.transcript_path;
     const inbox = env.CLAUDE_CODE_MESSAGING_SOCKET || '';
     const token = env.CLAUDE_CODE_MESSAGING_TOKEN || '';
-    const isIoGateway = Boolean(env.GATEWAY_WORKER_URL) ? 1 : 0;
+    const isIoGateway = Boolean(
+      (typeof env?.IO_GATEWAY_NOTIFY_SOCKET === 'string' && env.IO_GATEWAY_NOTIFY_SOCKET.trim())
+      || (typeof env?.IO_GATEWAY_CHANNEL === 'string' && env.IO_GATEWAY_CHANNEL.trim())
+      || (typeof env?.GATEWAY_WORKER_URL === 'string' && env.GATEWAY_WORKER_URL.trim())
+    ) ? 1 : 0;
     const isClaudeDesktop = (!isIoGateway && Boolean(env.CLAUDE_CODE_HOST_SESSION_ID)) ? 1 : 0;
 
     if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return false;

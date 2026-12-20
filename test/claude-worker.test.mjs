@@ -55,6 +55,23 @@ describe('Claude Code hook bindings and ancestor-PID socket worker', () => {
 
     assert.deepEqual(bindings.ownedSocketSessions(new Set([process.pid])), [s2]);
     assert.equal(bindings.getSession(s1).live, false);
+
+    // IO_GATEWAY_NOTIFY_SOCKET / IO_GATEWAY_CHANNEL marks IO Claude sessions as ioGateway=true (not Claude CLI/Desktop)
+    const sIo = '55555555-5555-5555-5555-555555555555';
+    assert.equal(bindings.recordHookEvent(
+      { hook_event_name: 'PreToolUse', tool_use_id: 'tu-io-1', session_id: sIo, transcript_path: join(dir, `${sIo}.jsonl`) },
+      {
+        CLAUDE_CODE_SESSION_ID: sIo,
+        CLAUDE_CODE_MESSAGING_SOCKET: join(dir, '888888.sock'),
+        CLAUDE_CODE_MESSAGING_TOKEN: 't-io',
+        IO_GATEWAY_NOTIFY_SOCKET: '/run/user/1000/io/production/notify.sock',
+        IO_GATEWAY_CHANNEL: 'production',
+      }
+    ), true);
+    const ioResolved = bindings.resolveCaller('tu-io-1');
+    assert.equal(ioResolved.sessionId, sIo);
+    assert.equal(ioResolved.ioGateway, true);
+    assert.equal(ioResolved.claudeDesktop, false);
   });
 
   it('connects before reserving (closed socket burns 0 attempts), handles dropped_by_hook + resend gap + MAX_SENDS=2, and runs ClaudeSocketWorker.tick()', async () => {

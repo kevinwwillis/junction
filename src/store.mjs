@@ -46,7 +46,13 @@ const STATUS_SORT_RANK = {
 };
 
 const ALLOWED_LIVENESS_META_KEYS = new Set(['confirmedStandaloneOpencode', 'ioGateway', 'codexApp']);
-const ROUTE_META_KEYS = ['recordsDir', 'appDataDir', 'ioGateway', 'codexApp', 'claudeDesktop', 'confirmedStandaloneOpencode'];
+const ROUTE_META_KEYS = ['recordsDir', 'appDataDir', 'ioGateway', 'codexApp', 'claudeDesktop', 'confirmedStandaloneOpencode', 'ioChatId'];
+
+function sanitizeSessionTitle(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, 200) : null;
+}
 
 function parseSessionKey(sessionKey) {
   if (typeof sessionKey !== 'string') return null;
@@ -538,18 +544,47 @@ export class JunctionStore {
   syncCallerMeta(caller) {
     if (!caller) return;
     const sessionKey = sessionKeyOf(caller.vendor, caller.nativeId);
-    const existing = this.db.prepare('SELECT meta, status, platform, vendor, session_title FROM sessions WHERE session_key = ?').get(sessionKey);
-    if (!existing) return;
     const rawVerifiedMeta = caller.meta && typeof caller.meta === 'object' ? caller.meta : {};
+    let existing = this.db.prepare('SELECT handle, meta, status, platform, vendor, session_title FROM sessions WHERE session_key = ?').get(sessionKey);
+
+    // Belt-and-suspenders auto-rebind: when an IO Gateway worker presents a verified
+    // ioChatId on a new vendor lane, automatically follow the chat's existing Phonebook handle.
+    const verifiedIoChatId = rawVerifiedMeta.ioGateway === true && typeof rawVerifiedMeta.ioChatId === 'string'
+      ? rawVerifiedMeta.ioChatId.trim().slice(0, 128)
+      : '';
+    if (verifiedIoChatId && (!existing || !existing.handle || existing.status === 'deregistered')) {
+      const prior = this.db.prepare(`
+        SELECT session_key FROM sessions
+        WHERE handle IS NOT NULL
+          AND status IN ('active', 'dormant', 'offline')
+          AND session_key != ?
+          AND json_extract(meta, '$.ioGateway') = 1
+          AND json_extract(meta, '$.ioChatId') = ?
+        ORDER BY last_seen_at DESC
+        LIMIT 1
+      `).get(sessionKey, verifiedIoChatId);
+      if (prior) {
+        this.rebindSession({
+          fromSessionKey: prior.session_key,
+          to: {
+            vendor: caller.vendor,
+            nativeId: caller.nativeId,
+            meta: rawVerifiedMeta,
+          },
+          reason: 'io-chat-id-auto-rebind',
+        });
+        existing = this.db.prepare('SELECT handle, meta, status, platform, vendor, session_title FROM sessions WHERE session_key = ?').get(sessionKey);
+      }
+    }
+
+    if (!existing) return;
     const { sessionTitle: rawSessionTitle, ...verifiedMeta } = rawVerifiedMeta;
     const hasMeta = Object.keys(verifiedMeta).length > 0;
     const existingMeta = parseJsonObject(existing.meta);
     delete existingMeta.sessionTitle;
     const mergedMeta = hasMeta ? { ...existingMeta, ...verifiedMeta } : existingMeta;
     const nextPlatform = mergePlatform(existing.vendor, mergedMeta, existing.platform);
-    const nextTitle = typeof rawSessionTitle === 'string' && rawSessionTitle.trim()
-      ? rawSessionTitle.trim().slice(0, 200)
-      : (existing.session_title ?? null);
+    const nextTitle = sanitizeSessionTitle(rawSessionTitle) || (existing.session_title ?? null);
 
     if (existing.status === 'deregistered') {
       // Preserve tombstone status and last_seen_at; only keep verified routing metadata current.
@@ -564,6 +599,201 @@ export class JunctionStore {
     const nextStatus = (existing.status === 'dormant' || existing.status === 'offline') ? 'active' : existing.status;
     this.db.prepare('UPDATE sessions SET meta = ?, platform = ?, session_title = ?, status = ?, last_seen_at = ? WHERE session_key = ?')
       .run(JSON.stringify(mergedMeta), nextPlatform, nextTitle, nextStatus, now, sessionKey);
+  }
+
+  /**
+   * Atomically rebind an existing Phonebook registration to a new underlying
+   * (vendor, nativeId) session when a single host chat (e.g. IO Gateway) switches
+   * models across vendor lanes. Preserves all Phonebook metadata, spaces, and
+   * unacknowledged deliveries without sending a self-takeover notice.
+   */
+  rebindSession(args = {}) {
+    requirePlainObject(args, ['fromSessionKey', 'from', 'to', 'reason']);
+    const hasFromKey = args.fromSessionKey !== undefined;
+    const hasFromObj = args.from !== undefined;
+    requireThat(hasFromKey !== hasFromObj, 'Provide exactly one of fromSessionKey or from');
+
+    let fromSessionKey;
+    if (hasFromKey) {
+      const rawKey = requireString(args.fromSessionKey, 'fromSessionKey', { min: 1, max: 260 });
+      const parsed = parseSessionKey(rawKey);
+      requireThat(parsed, `Invalid fromSessionKey: ${rawKey}`);
+      fromSessionKey = sessionKeyOf(parsed.vendor, parsed.nativeId);
+    } else {
+      const fromObj = requirePlainObject(args.from, ['vendor', 'nativeId']);
+      fromSessionKey = sessionKeyOf(fromObj.vendor, fromObj.nativeId);
+    }
+
+    const toObj = requirePlainObject(args.to, ['vendor', 'nativeId', 'meta']);
+    const toSessionKey = sessionKeyOf(toObj.vendor, toObj.nativeId);
+    const rawToMeta = toObj.meta === undefined ? {} : requirePlainObject(toObj.meta);
+    const toRouteInput = extractRouteMeta(rawToMeta);
+    const toTitleInput = sanitizeSessionTitle(rawToMeta.sessionTitle);
+    if (args.reason !== undefined) {
+      requireString(args.reason, 'reason', { min: 1, max: 120 });
+    }
+
+    const result = this.transaction(() => {
+      const now = new Date().toISOString();
+      const oldRow = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(fromSessionKey);
+      if (!oldRow || oldRow.status === 'deregistered' || !oldRow.handle) {
+        return {
+          rebound: false,
+          reason: 'not_registered',
+          handle: null,
+          fromSessionKey,
+          toSessionKey,
+          retargetedDeliveries: 0,
+          requeuedDeliveries: 0,
+          agent: null,
+        };
+      }
+
+      const oldMeta = parseJsonObject(oldRow.meta);
+      if (fromSessionKey === toSessionKey) {
+        const mergedMeta = { ...oldMeta, ...toRouteInput };
+        const nextPlatform = mergePlatform(oldRow.vendor, mergedMeta, oldRow.platform);
+        const nextTitle = toTitleInput || oldRow.session_title || null;
+        this.db.prepare(`
+          UPDATE sessions
+          SET meta = ?, platform = ?, session_title = ?, status = 'active', last_seen_at = ?
+          WHERE session_key = ?
+        `).run(JSON.stringify(mergedMeta), nextPlatform, nextTitle, now, toSessionKey);
+        return {
+          rebound: false,
+          reason: 'same_session',
+          handle: oldRow.handle,
+          fromSessionKey,
+          toSessionKey,
+          retargetedDeliveries: 0,
+          requeuedDeliveries: 0,
+          agent: this.#sessionRow(toSessionKey),
+        };
+      }
+
+      const existingTo = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(toSessionKey);
+      if (existingTo && existingTo.handle && existingTo.handle !== oldRow.handle && existingTo.status !== 'deregistered') {
+        throw new JunctionError(
+          'CONFLICT',
+          `Target session "${toSessionKey}" already owns active handle "${existingTo.handle}"`,
+          409
+        );
+      }
+
+      const existingToMeta = existingTo ? extractRouteMeta(parseJsonObject(existingTo.meta)) : {};
+      // Preserve ioChatId across lanes without leaking vendor-specific paths (e.g. Antigravity recordsDir) to another vendor.
+      const inheritedIoMeta = {
+        ...(oldMeta.ioChatId && toRouteInput.ioChatId === undefined && existingToMeta.ioChatId === undefined
+          ? { ioChatId: oldMeta.ioChatId }
+          : {}),
+      };
+      const nextMeta = { ...existingToMeta, ...inheritedIoMeta, ...toRouteInput };
+      const toPlatform = detectPlatform(toObj.vendor, nextMeta);
+      const toRouteKind = initialRouteKind(toObj.vendor, nextMeta);
+      const nextTitle = toTitleInput || existingTo?.session_title || oldRow.session_title || null;
+      const handle = oldRow.handle;
+
+      // Release handle and cleanly retire old session key without sending a self-takeover notice.
+      this.db.prepare(`
+        UPDATE sessions
+        SET handle = NULL, last_handle = ?, allow_unregistered_senders = 0, status = 'deregistered', last_seen_at = ?
+        WHERE session_key = ?
+      `).run(handle, now, fromSessionKey);
+
+      if (existingTo) {
+        this.db.prepare(`
+          UPDATE sessions
+          SET handle = ?, last_handle = ?, display_name = ?, description = ?,
+              tags_json = ?, owned_repos_json = ?, platform = ?, session_title = ?,
+              status = 'active', allow_unregistered_senders = ?, meta = ?,
+              registered_at = ?, last_seen_at = ?
+          WHERE session_key = ?
+        `).run(
+          handle, handle, oldRow.display_name, oldRow.description,
+          oldRow.tags_json, oldRow.owned_repos_json, toPlatform, nextTitle,
+          oldRow.allow_unregistered_senders, JSON.stringify(nextMeta),
+          oldRow.registered_at, now, toSessionKey
+        );
+      } else {
+        this.db.prepare(`
+          INSERT INTO sessions(
+            session_key, vendor, native_id, handle, last_handle, display_name, description,
+            tags_json, owned_repos_json, platform, session_title, status, allow_unregistered_senders,
+            meta, registered_at, last_seen_at
+          ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+        `).run(
+          toSessionKey, toObj.vendor, toObj.nativeId, handle, handle, oldRow.display_name, oldRow.description,
+          oldRow.tags_json, oldRow.owned_repos_json, toPlatform, nextTitle,
+          oldRow.allow_unregistered_senders, JSON.stringify(nextMeta), oldRow.registered_at, now
+        );
+      }
+
+      // Move all space memberships to the rebound session key.
+      const oldSpaces = this.db.prepare('SELECT space_id FROM space_members WHERE session_key = ?')
+        .all(fromSessionKey)
+        .map((r) => r.space_id);
+      const targetSpaces = new Set([DEFAULT_SPACE, ...oldSpaces]);
+      for (const spaceId of targetSpaces) {
+        this.db.prepare('INSERT OR IGNORE INTO space_members(space_id, session_key, joined_at) VALUES(?, ?, ?)')
+          .run(spaceId, toSessionKey, now);
+      }
+      this.db.prepare('DELETE FROM space_members WHERE session_key = ?').run(fromSessionKey);
+
+      // Retarget unacknowledged non-failed deliveries:
+      // - queued/leased/sent -> re-queued onto new lane so pending wakes reach it immediately
+      // - delivered -> kept 'delivered' (no duplicate wake spam) but retargeted so read_messages & ack_message work
+      const pending = this.db.prepare(`
+        SELECT id, message_id, state
+        FROM deliveries
+        WHERE recipient_session_key = ?
+          AND state NOT IN ('acknowledged', 'failed')
+      `).all(fromSessionKey);
+
+      let retargetedDeliveries = 0;
+      let requeuedDeliveries = 0;
+      for (const d of pending) {
+        const duplicate = this.db.prepare(
+          'SELECT 1 FROM deliveries WHERE message_id = ? AND recipient_session_key = ?'
+        ).get(d.message_id, toSessionKey);
+        if (duplicate) continue;
+
+        if (d.state === 'delivered') {
+          this.db.prepare(`
+            UPDATE deliveries
+            SET recipient_session_key = ?, vendor = ?, native_id = ?, route_kind = ?,
+                recipient_meta_json = NULL, updated_at = ?
+            WHERE id = ?
+          `).run(toSessionKey, toObj.vendor, toObj.nativeId, toRouteKind, now, d.id);
+          retargetedDeliveries += 1;
+        } else {
+          this.db.prepare(`
+            UPDATE deliveries
+            SET recipient_session_key = ?, vendor = ?, native_id = ?, route_kind = ?,
+                recipient_meta_json = NULL, state = 'queued', retry_at = 0,
+                lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL,
+                updated_at = ?
+            WHERE id = ?
+          `).run(toSessionKey, toObj.vendor, toObj.nativeId, toRouteKind, now, d.id);
+          retargetedDeliveries += 1;
+          requeuedDeliveries += 1;
+        }
+      }
+
+      return {
+        rebound: true,
+        handle,
+        fromSessionKey,
+        toSessionKey,
+        retargetedDeliveries,
+        requeuedDeliveries,
+        agent: this.#sessionRow(toSessionKey),
+      };
+    });
+
+    if (result.requeuedDeliveries > 0) {
+      this.events.emit('change');
+    }
+    return result;
   }
 
   register(caller, args = {}) {
