@@ -186,17 +186,24 @@ export function isIoGatewayEnv(env = process.env) {
   );
 }
 
+function isTruthyEnvFlag(value) {
+  if (typeof value !== 'string') return false;
+  const norm = value.trim().toLowerCase();
+  return norm === '1' || norm === 'true' || norm === 'yes';
+}
+
 function extractIoGatewayContext(env = process.env) {
   if (!isIoGatewayEnv(env)) {
-    return { ioGateway: false, ioTitle: null, ioChatId: null };
+    return { ioGateway: false, ioTitle: null, ioChatId: null, ioEphemeral: false };
   }
   const ioTitle = typeof env?.IO_GATEWAY_SESSION_TITLE === 'string' && env.IO_GATEWAY_SESSION_TITLE.trim()
     ? env.IO_GATEWAY_SESSION_TITLE.trim().slice(0, 200)
     : null;
-  const ioChatId = typeof env?.IO_GATEWAY_CHAT_ID === 'string' && env.IO_GATEWAY_CHAT_ID.trim()
+  const ioEphemeral = isTruthyEnvFlag(env?.IO_GATEWAY_EPHEMERAL);
+  const ioChatId = !ioEphemeral && typeof env?.IO_GATEWAY_CHAT_ID === 'string' && env.IO_GATEWAY_CHAT_ID.trim()
     ? env.IO_GATEWAY_CHAT_ID.trim().slice(0, 128)
     : null;
-  return { ioGateway: true, ioTitle, ioChatId };
+  return { ioGateway: true, ioTitle, ioChatId, ioEphemeral };
 }
 
 function extractCodexThreadId(meta) {
@@ -268,7 +275,7 @@ export function resolveCallerIdentity(
     const brainDir = dirname(agyArtifacts);
     const recordsDir = join(brainDir, agyRoot);
     const appDataDir = dirname(brainDir);
-    const { ioGateway, ioTitle, ioChatId } = extractIoGatewayContext(env);
+    const { ioGateway, ioTitle, ioChatId, ioEphemeral } = extractIoGatewayContext(env);
     return {
       vendor: 'antigravity',
       nativeId: agyRoot,
@@ -280,6 +287,7 @@ export function resolveCallerIdentity(
         ioGateway,
         ...(ioTitle ? { sessionTitle: ioTitle } : {}),
         ...(ioChatId ? { ioChatId } : {}),
+        ...(ioEphemeral ? { ioEphemeral: true } : {}),
       },
     };
   }
@@ -287,7 +295,7 @@ export function resolveCallerIdentity(
   // 2. OpenCode (standalone or IO OpenCode): supplies _meta["ai.opencode/sessionID"].
   const ocSession = m['ai.opencode/sessionID'];
   if (typeof ocSession === 'string' && ocSession.trim()) {
-    const { ioGateway, ioTitle, ioChatId } = extractIoGatewayContext(env);
+    const { ioGateway, ioTitle, ioChatId, ioEphemeral } = extractIoGatewayContext(env);
     return {
       vendor: 'opencode',
       nativeId: ocSession.trim(),
@@ -295,6 +303,7 @@ export function resolveCallerIdentity(
         ...(ioGateway ? { ioGateway: true } : {}),
         ...(ioTitle ? { sessionTitle: ioTitle } : {}),
         ...(ioChatId ? { ioChatId } : {}),
+        ...(ioEphemeral ? { ioEphemeral: true } : {}),
       },
     };
   }
@@ -324,6 +333,7 @@ export function resolveCallerIdentity(
         claudeDesktop: ioGateway ? false : resolved.claudeDesktop,
         ...(ioGateway && ioCtx.ioTitle ? { sessionTitle: ioCtx.ioTitle } : {}),
         ...(ioGateway && ioCtx.ioChatId ? { ioChatId: ioCtx.ioChatId } : {}),
+        ...(ioGateway && ioCtx.ioEphemeral ? { ioEphemeral: true } : {}),
       },
     };
   }
@@ -332,7 +342,7 @@ export function resolveCallerIdentity(
   // verifies executor-injected thread ID metadata (x-codex-turn-metadata / threadId / openai/threadId).
   const codexThreadId = extractCodexThreadId(m);
   if (codexThreadId) {
-    const { ioGateway, ioTitle, ioChatId } = extractIoGatewayContext(env);
+    const { ioGateway, ioTitle, ioChatId, ioEphemeral } = extractIoGatewayContext(env);
     const rawPipe = typeof env?.CODEX_APP_TOOLS_PIPE_PATH === 'string' ? env.CODEX_APP_TOOLS_PIPE_PATH.trim() : '';
     const callerHostId = typeof env?.CODEX_APP_TOOLS_CALLER_HOST_ID === 'string' && env.CODEX_APP_TOOLS_CALLER_HOST_ID.trim()
       ? env.CODEX_APP_TOOLS_CALLER_HOST_ID.trim()
@@ -353,6 +363,7 @@ export function resolveCallerIdentity(
         codexApp,
         ...(ioTitle ? { sessionTitle: ioTitle } : {}),
         ...(ioChatId ? { ioChatId } : {}),
+        ...(ioEphemeral ? { ioEphemeral: true } : {}),
       },
     };
   }

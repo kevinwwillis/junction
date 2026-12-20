@@ -109,6 +109,43 @@ describe('MCP server identity resolution and live MCP transport', () => {
     assert.equal(ioOc.meta.ioGateway, true);
     assert.equal(ioOc.meta.sessionTitle, 'IO OpenCode Chat');
     assert.equal(ioOc.meta.ioChatId, 'chat-io-5678');
+
+    // IO_GATEWAY_EPHEMERAL=1 (scheduled/wakeup runs sharing the owning chat's IO_GATEWAY_CHAT_ID)
+    // keeps ioGateway=true, sets ioEphemeral=true, and omits ioChatId so auto-rebind never steals the owning handle.
+    const ioSchedClaude = resolveCallerIdentity(
+      { 'claudecode/toolUseId': 'tu-io-sched' },
+      {
+        claudeBindings: {
+          resolveCaller: () => ({ sessionId: rootId, ioGateway: true, claudeDesktop: false }),
+        },
+        env: {
+          IO_GATEWAY_NOTIFY_SOCKET: '/run/user/1000/io/production/notify.sock',
+          IO_GATEWAY_CHAT_ID: 'chat-io-1234',
+          IO_GATEWAY_EPHEMERAL: '1',
+        },
+      }
+    );
+    assert.equal(ioSchedClaude.meta.ioGateway, true);
+    assert.equal(ioSchedClaude.meta.ioEphemeral, true);
+    assert.equal(ioSchedClaude.meta.ioChatId, undefined);
+
+    const ioSchedAgy = resolveCallerIdentity(
+      {
+        'antigravity.google/conversation_id': rootId,
+        'antigravity.google/root_conversation_id': rootId,
+        'antigravity.google/artifacts_dir': `/home/alice/.gemini/antigravity-cli/brain/${rootId}`,
+      },
+      {
+        env: {
+          IO_GATEWAY_CHANNEL: 'production',
+          IO_GATEWAY_CHAT_ID: 'chat-io-1234',
+          IO_GATEWAY_EPHEMERAL: 'true',
+        },
+      }
+    );
+    assert.equal(ioSchedAgy.meta.ioGateway, true);
+    assert.equal(ioSchedAgy.meta.ioEphemeral, true);
+    assert.equal(ioSchedAgy.meta.ioChatId, undefined);
   });
 
   it('drives createJunctionMcpServer over InMemoryTransport end-to-end and rejects forged args.meta', async () => {

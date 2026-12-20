@@ -54,12 +54,16 @@ function sanitizeSessionTitle(raw) {
   return cleaned ? cleaned.slice(0, 200) : null;
 }
 
-function mergeVerifiedSessionMeta(existingMeta = {}, verifiedMeta = {}) {
+function mergeVerifiedSessionMeta(vendor, existingMeta = {}, verifiedMeta = {}) {
   const merged = { ...existingMeta, ...verifiedMeta };
   delete merged.sessionTitle;
-  // Once a session is confirmed as IO-gateway hosted (e.g. via POST /api/sessions/rebind
+  // Ephemeral/scheduled runs never claim the owning chat's ioChatId in sessions.meta.
+  if (verifiedMeta.ioEphemeral === true) {
+    delete merged.ioChatId;
+  }
+  // Once a Claude Code session is confirmed as IO-gateway hosted (e.g. via POST /api/sessions/rebind
   // or IO env markers), never let a stripped Claude hook env downgrade ioGateway back to false.
-  if (existingMeta.ioGateway === true && verifiedMeta.ioGateway === false) {
+  if (vendor === 'claude-code' && existingMeta.ioGateway === true && verifiedMeta.ioGateway === false) {
     merged.ioGateway = true;
     if (merged.claudeDesktop === true) merged.claudeDesktop = false;
   }
@@ -561,7 +565,10 @@ export class JunctionStore {
 
     // Belt-and-suspenders auto-rebind: when an IO Gateway worker presents a verified
     // ioChatId on a new vendor lane, automatically follow the chat's existing Phonebook handle.
-    const verifiedIoChatId = rawVerifiedMeta.ioGateway === true && typeof rawVerifiedMeta.ioChatId === 'string'
+    // Never auto-rebind onto ephemeral/scheduled/wakeup runs (IO_GATEWAY_EPHEMERAL=1).
+    const verifiedIoChatId = rawVerifiedMeta.ioGateway === true
+      && rawVerifiedMeta.ioEphemeral !== true
+      && typeof rawVerifiedMeta.ioChatId === 'string'
       ? rawVerifiedMeta.ioChatId.trim().slice(0, 128)
       : '';
     if (verifiedIoChatId && (!existing || !existing.handle || existing.status === 'deregistered')) {
@@ -593,7 +600,7 @@ export class JunctionStore {
     const { sessionTitle: rawSessionTitle, ...verifiedMeta } = rawVerifiedMeta;
     const hasMeta = Object.keys(verifiedMeta).length > 0;
     const existingMeta = parseJsonObject(existing.meta);
-    const mergedMeta = hasMeta ? mergeVerifiedSessionMeta(existingMeta, verifiedMeta) : existingMeta;
+    const mergedMeta = hasMeta ? mergeVerifiedSessionMeta(existing.vendor, existingMeta, verifiedMeta) : existingMeta;
     delete mergedMeta.sessionTitle;
     const nextPlatform = mergePlatform(existing.vendor, mergedMeta, existing.platform);
     const nextTitle = sanitizeSessionTitle(rawSessionTitle) || (existing.session_title ?? null);
@@ -904,8 +911,8 @@ export class JunctionStore {
 
       const existingMeta = existingSelf ? parseJsonObject(existingSelf.meta) : {};
       const nextMeta = existingSelf
-        ? mergeVerifiedSessionMeta(existingMeta, verifiedMeta)
-        : mergeVerifiedSessionMeta({}, verifiedMeta);
+        ? mergeVerifiedSessionMeta(vendor, existingMeta, verifiedMeta)
+        : mergeVerifiedSessionMeta(vendor, {}, verifiedMeta);
       const platform = mergePlatform(vendor, nextMeta, existingSelf?.platform || '');
       const sessionTitle = typeof rawSessionTitle === 'string' && rawSessionTitle.trim()
         ? rawSessionTitle.trim().slice(0, 200)

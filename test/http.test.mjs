@@ -373,6 +373,17 @@ describe('Junction v2 HTTP server', () => {
     assert.equal((await claudeSend.json()).sender, 'io-feature-onboarding');
 
     // 2. Belt-and-suspenders ioChatId auto-rebind: Claude -> Codex without explicit HTTP rebind
+    // First, an ephemeral scheduled run sharing the SAME ioChatId (ioEphemeral: true) must NOT hijack the handle or unread deliveries!
+    const scheduledRun = {
+      vendor: 'codex',
+      nativeId: '01a285a3-9999-7071-8ec1-005fbe7b8792',
+      meta: { ioGateway: true, codexApp: false, ioChatId: 'io-chat-feature-1', ioEphemeral: true },
+    };
+    const schedList = await rpc('list_agents', scheduledRun, {});
+    assert.equal(schedList.status, 200);
+    assert.equal(store.getSessionByHandle('io-feature-onboarding').sessionKey, `claude-code:${claudeLane.nativeId}`);
+    assert.equal(store.getSession(`codex:${scheduledRun.nativeId}`), null);
+
     const codexSend = await rpc('send_message', codexLane, { recipients: ['peer-mgr'], text: 'Now on Codex via auto-rebind!' });
     assert.equal(codexSend.status, 200);
     const codexSentBody = await codexSend.json();
