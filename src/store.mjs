@@ -653,20 +653,28 @@ export class JunctionStore {
       if (fromSessionKey === toSessionKey) {
         const mergedMeta = { ...oldMeta, ...toRouteInput };
         const nextPlatform = mergePlatform(oldRow.vendor, mergedMeta, oldRow.platform);
+        const nextRouteKind = initialRouteKind(oldRow.vendor, mergedMeta);
         const nextTitle = toTitleInput || oldRow.session_title || null;
         this.db.prepare(`
           UPDATE sessions
           SET meta = ?, platform = ?, session_title = ?, status = 'active', last_seen_at = ?
           WHERE session_key = ?
         `).run(JSON.stringify(mergedMeta), nextPlatform, nextTitle, now, toSessionKey);
+        const rerouted = this.db.prepare(`
+          UPDATE deliveries
+          SET route_kind = ?, retry_at = 0, updated_at = ?
+          WHERE recipient_session_key = ?
+            AND state = 'queued'
+            AND route_kind != ?
+        `).run(nextRouteKind, now, toSessionKey, nextRouteKind).changes;
         return {
           rebound: false,
           reason: 'same_session',
           handle: oldRow.handle,
           fromSessionKey,
           toSessionKey,
-          retargetedDeliveries: 0,
-          requeuedDeliveries: 0,
+          retargetedDeliveries: rerouted,
+          requeuedDeliveries: rerouted,
           agent: this.#sessionRow(toSessionKey),
         };
       }

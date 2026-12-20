@@ -395,6 +395,31 @@ describe('Junction v2 HTTP server', () => {
     assert.equal(backBody.agent.sessionKey, `antigravity:${agyLane.nativeId}`);
     assert.equal(backBody.agent.meta.recordsDir, agyLane.meta.recordsDir);
 
+    // 3b. Same-session rebind refreshes stale queued delivery route_kind (e.g. pull-claude-socket -> push-io-claude)
+    const mislabeledClaude = {
+      vendor: 'claude-code',
+      nativeId: '77777777-7777-7777-7777-777777777777',
+      meta: { ioGateway: false, claudeDesktop: false },
+    };
+    await rpc('register', mislabeledClaude, { handle: 'mislabeled-io-claude', description: 'Mislabeled Claude.' });
+    const stuckMsg = await (await rpc('send_message', peer, { recipients: ['mislabeled-io-claude'], text: 'Wake me via IO!' })).json();
+    assert.equal(stuckMsg.deliveries[0].routeKind, 'pull-claude-socket');
+    const fixRouteRes = await rebind({
+      fromSessionKey: `claude-code:${mislabeledClaude.nativeId}`,
+      to: { vendor: 'claude-code', nativeId: mislabeledClaude.nativeId, meta: { ioGateway: true, claudeDesktop: false } },
+      reason: 'repair-io-route',
+    });
+    assert.equal(fixRouteRes.status, 200);
+    const fixRouteBody = await fixRouteRes.json();
+    assert.equal(fixRouteBody.rebound, false);
+    assert.equal(fixRouteBody.reason, 'same_session');
+    assert.equal(fixRouteBody.retargetedDeliveries, 1);
+    assert.equal(fixRouteBody.requeuedDeliveries, 1);
+    assert.equal(fixRouteBody.agent.platform, 'IO (Claude)');
+    assert.equal(fixRouteBody.agent.routeKind, 'push-io-claude');
+    const fixedReceipt = await (await rpc('read_receipt', peer, { messageId: stuckMsg.messageId })).json();
+    assert.equal(fixedReceipt.deliveries[0].routeKind, 'push-io-claude');
+
     // 4. 409 CONFLICT when target already owns a different active handle
     const conflictRes = await rebind({
       fromSessionKey: `antigravity:${agyLane.nativeId}`,
