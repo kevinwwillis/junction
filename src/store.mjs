@@ -54,6 +54,18 @@ function sanitizeSessionTitle(raw) {
   return cleaned ? cleaned.slice(0, 200) : null;
 }
 
+function mergeVerifiedSessionMeta(existingMeta = {}, verifiedMeta = {}) {
+  const merged = { ...existingMeta, ...verifiedMeta };
+  delete merged.sessionTitle;
+  // Once a session is confirmed as IO-gateway hosted (e.g. via POST /api/sessions/rebind
+  // or IO env markers), never let a stripped Claude hook env downgrade ioGateway back to false.
+  if (existingMeta.ioGateway === true && verifiedMeta.ioGateway === false) {
+    merged.ioGateway = true;
+    if (merged.claudeDesktop === true) merged.claudeDesktop = false;
+  }
+  return merged;
+}
+
 function parseSessionKey(sessionKey) {
   if (typeof sessionKey !== 'string') return null;
   const idx = sessionKey.indexOf(':');
@@ -581,8 +593,8 @@ export class JunctionStore {
     const { sessionTitle: rawSessionTitle, ...verifiedMeta } = rawVerifiedMeta;
     const hasMeta = Object.keys(verifiedMeta).length > 0;
     const existingMeta = parseJsonObject(existing.meta);
-    delete existingMeta.sessionTitle;
-    const mergedMeta = hasMeta ? { ...existingMeta, ...verifiedMeta } : existingMeta;
+    const mergedMeta = hasMeta ? mergeVerifiedSessionMeta(existingMeta, verifiedMeta) : existingMeta;
+    delete mergedMeta.sessionTitle;
     const nextPlatform = mergePlatform(existing.vendor, mergedMeta, existing.platform);
     const nextTitle = sanitizeSessionTitle(rawSessionTitle) || (existing.session_title ?? null);
 
@@ -891,10 +903,9 @@ export class JunctionStore {
       }
 
       const existingMeta = existingSelf ? parseJsonObject(existingSelf.meta) : {};
-      delete existingMeta.sessionTitle;
       const nextMeta = existingSelf
-        ? { ...existingMeta, ...verifiedMeta }
-        : { ...verifiedMeta };
+        ? mergeVerifiedSessionMeta(existingMeta, verifiedMeta)
+        : mergeVerifiedSessionMeta({}, verifiedMeta);
       const platform = mergePlatform(vendor, nextMeta, existingSelf?.platform || '');
       const sessionTitle = typeof rawSessionTitle === 'string' && rawSessionTitle.trim()
         ? rawSessionTitle.trim().slice(0, 200)

@@ -420,6 +420,18 @@ describe('Junction v2 HTTP server', () => {
     const fixedReceipt = await (await rpc('read_receipt', peer, { messageId: stuckMsg.messageId })).json();
     assert.equal(fixedReceipt.deliveries[0].routeKind, 'push-io-claude');
 
+    // Subsequent Claude tool calls or re-register with stripped hook env (ioGateway: false) must NOT downgrade confirmed ioGateway: true
+    await rpc('list_agents', mislabeledClaude, {});
+    const afterList = store.getSessionByHandle('mislabeled-io-claude');
+    assert.equal(afterList.platform, 'IO (Claude)');
+    assert.equal(afterList.routeKind, 'push-io-claude');
+    assert.equal(afterList.meta.ioGateway, true);
+    await rpc('register', mislabeledClaude, { handle: 'mislabeled-io-claude', tags: ['sticky'] });
+    const afterRereg = store.getSessionByHandle('mislabeled-io-claude');
+    assert.equal(afterRereg.platform, 'IO (Claude)');
+    assert.equal(afterRereg.routeKind, 'push-io-claude');
+    assert.equal(afterRereg.meta.ioGateway, true);
+
     // 4. 409 CONFLICT when target already owns a different active handle
     const conflictRes = await rebind({
       fromSessionKey: `antigravity:${agyLane.nativeId}`,
