@@ -170,9 +170,14 @@ export function resolveIoGatewayTarget({ gatewayUrl = null, url = null, socketPa
  * Send a lane-generic `input/notify` notice to an IO Agent Gateway over a
  * local Unix domain socket (`socketPath` / `ws+unix:`) or loopback WebSocket.
  *
+ * When `wake === false`, probes `notify/capabilities` over the same WebSocket
+ * first and fails closed (`status: 'unsupported'`) unless the gateway explicitly
+ * advertises `capabilities.silentNotify === true`.
+ *
  * Returns:
- *   { status: 'delivered', inputSeq, gatewayUrl }
+ *   { status: 'delivered', inputSeq, deferred, queuedCount?, gatewayUrl }
  *   { status: 'not_found', gatewayUrl }     // 404: this gateway does not own (lane, nativeId)
+ *   { status: 'unsupported', reason, gatewayUrl } // wake:false refused fail-closed by older gateway
  *   { status: 'error', reason, gatewayUrl, authError? } // network/auth/protocol failure
  */
 export async function sendIoGatewayNotify({
@@ -185,9 +190,18 @@ export async function sendIoGatewayNotify({
   input,
   title = '',
   sender = 'junction',
+  wake = true,
   timeoutMs = 15_000,
 }) {
   const fallbackUrl = gatewayUrl || socketPath || '';
+  if (typeof wake !== 'boolean') {
+    return {
+      status: 'error',
+      reason: 'IO gateway wake option must be a boolean',
+      gatewayUrl: fallbackUrl,
+      authError: false,
+    };
+  }
   let target;
   try {
     target = resolveIoGatewayTarget({ gatewayUrl, socketPath });
@@ -233,12 +247,30 @@ export async function sendIoGatewayNotify({
     let settled = false;
     let ws = null;
     let timer = null;
+    let phase = wake ? 'notify' : 'capabilities';
     const finish = (value) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       try { ws?.close(); } catch { /* ignore */ }
       resolve(value);
+    };
+
+    const sendNotifyFrame = () => {
+      phase = 'notify';
+      ws.send(JSON.stringify({
+        id: 1,
+        method: 'input/notify',
+        params: {
+          lane,
+          nativeId,
+          clientId,
+          sender,
+          input: boundedInput,
+          ...(wake === false ? { wake: false } : {}),
+          ...(boundedTitle ? { title: boundedTitle } : {}),
+        },
+      }));
     };
 
     try {
@@ -262,18 +294,15 @@ export async function sendIoGatewayNotify({
 
     ws.on('open', () => {
       try {
-        ws.send(JSON.stringify({
-          id: 1,
-          method: 'input/notify',
-          params: {
-            lane,
-            nativeId,
-            clientId,
-            sender,
-            input: boundedInput,
-            ...(boundedTitle ? { title: boundedTitle } : {}),
-          },
-        }));
+        if (wake === false) {
+          ws.send(JSON.stringify({
+            id: 0,
+            method: 'notify/capabilities',
+            params: {},
+          }));
+        } else {
+          sendNotifyFrame();
+        }
       } catch (err) {
         finish({
           status: 'error',
@@ -291,6 +320,47 @@ export async function sendIoGatewayNotify({
       } catch {
         return;
       }
+
+      if (phase === 'capabilities') {
+        if (msg?.id !== 0 && !(msg?.id === null && msg?.error)) return;
+        if (msg.error) {
+          if (msg.error.code === 401) {
+            finish({
+              status: 'error',
+              reason: `IO gateway error ${msg.error.code}${msg.error.message ? `: ${msg.error.message}` : ''}`,
+              gatewayUrl: target.url,
+              authError: true,
+            });
+            return;
+          }
+          finish({
+            status: 'unsupported',
+            reason: `IO gateway does not support notify/capabilities (${msg.error.code ?? 'error'})`,
+            gatewayUrl: target.url,
+          });
+          return;
+        }
+        if (msg.result?.capabilities?.silentNotify === true) {
+          try {
+            sendNotifyFrame();
+          } catch (err) {
+            finish({
+              status: 'error',
+              reason: `IO gateway send failed: ${err.message}`,
+              gatewayUrl: target.url,
+              authError: false,
+            });
+          }
+        } else {
+          finish({
+            status: 'unsupported',
+            reason: 'IO gateway does not advertise capabilities.silentNotify',
+            gatewayUrl: target.url,
+          });
+        }
+        return;
+      }
+
       if (msg?.id !== 1 && !(msg?.id === null && msg?.error)) return;
       if (msg.error) {
         if (msg.error.code === 404) {
@@ -306,8 +376,27 @@ export async function sendIoGatewayNotify({
         }
         return;
       }
+      if (wake === false) {
+        if (msg.result?.deferred === true) {
+          finish({
+            status: 'delivered',
+            deferred: true,
+            inputSeq: typeof msg.result.inputSeq === 'number' ? msg.result.inputSeq : null,
+            queuedCount: typeof msg.result.queuedCount === 'number' ? msg.result.queuedCount : null,
+            gatewayUrl: target.url,
+          });
+        } else {
+          finish({
+            status: 'error',
+            reason: 'IO gateway silent notify reply missing deferred: true',
+            gatewayUrl: target.url,
+            authError: false,
+          });
+        }
+        return;
+      }
       if (typeof msg.result?.inputSeq === 'number') {
-        finish({ status: 'delivered', inputSeq: msg.result.inputSeq, gatewayUrl: target.url });
+        finish({ status: 'delivered', deferred: false, inputSeq: msg.result.inputSeq, gatewayUrl: target.url });
       } else {
         finish({
           status: 'error',

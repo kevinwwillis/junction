@@ -550,4 +550,170 @@ describe('JunctionStore', () => {
       store.close();
     }
   });
+
+  it('supports silent/no-wake delivery (per-message wake, space defaultWake, dormant silent broadcast, deferred parking, and takeover/rebind preservation)', () => {
+    const store = makeStore();
+    try {
+      const sender = {
+        vendor: 'antigravity',
+        nativeId: '11111111-1111-1111-1111-111111111111',
+        meta: { ioGateway: true },
+      };
+      const ioDormant = {
+        vendor: 'claude-code',
+        nativeId: '22222222-2222-2222-2222-222222222222',
+        meta: { ioGateway: true },
+      };
+      const desktopPeer = {
+        vendor: 'antigravity',
+        nativeId: '33333333-3333-3333-3333-333333333333',
+        meta: { appDataDir: '/home/k/.gemini/antigravity', recordsDir: '/home/k/.gemini/antigravity/brain/33333333-3333-3333-3333-333333333333' },
+      };
+      const offlinePeer = {
+        vendor: 'codex',
+        nativeId: '44444444-4444-4444-4444-444444444444',
+        meta: { ioGateway: false, codexApp: false },
+      };
+      const outsider = { vendor: 'opencode', nativeId: 'ses_outsider_silent' };
+
+      store.register(sender, { handle: 'sender-mgr', description: 'Sender.' });
+      store.register(ioDormant, { handle: 'dormant-io', description: 'Dormant IO standing agent.' });
+      store.register(desktopPeer, { handle: 'desktop-peer', description: 'Antigravity Desktop peer.' });
+      store.register(offlinePeer, { handle: 'offline-peer', description: 'Offline peer.' });
+      store.register(outsider, { handle: 'outsider-mgr', description: 'Not in absorbers.' });
+
+      // Cannot set defaultWake: false on general
+      assert.throws(
+        () => store.manageSpace(sender, { action: 'update', space: 'general', defaultWake: false }),
+        (err) => err.code === 'INVALID_ARGUMENT' && err.status === 400
+      );
+      assert.throws(
+        () => store.manageSpace(sender, { action: 'list', defaultWake: false }),
+        (err) => err.code === 'INVALID_ARGUMENT' && err.status === 400
+      );
+
+      // Create silent-by-default space 'absorbers'
+      const created = store.manageSpace(sender, { action: 'create', space: 'absorbers', name: 'STTC Absorbers', defaultWake: false });
+      assert.equal(created.defaultWake, false);
+      assert.equal(created.created, true);
+
+      store.manageSpace(ioDormant, { action: 'join', space: 'absorbers' });
+      store.manageSpace(desktopPeer, { action: 'join', space: 'absorbers' });
+      store.manageSpace(offlinePeer, { action: 'join', space: 'absorbers' });
+
+      // Non-member cannot update space
+      assert.throws(
+        () => store.manageSpace(outsider, { action: 'update', space: 'absorbers', defaultWake: true }),
+        (err) => err.code === 'FORBIDDEN' && err.status === 403
+      );
+
+      // Member can toggle defaultWake via update, then restore false
+      const toggled = store.manageSpace(sender, { action: 'update', space: 'absorbers', defaultWake: true });
+      assert.equal(toggled.defaultWake, true);
+      const restored = store.manageSpace(sender, { action: 'update', space: 'absorbers', defaultWake: false });
+      assert.equal(restored.defaultWake, false);
+      const spaces = store.listSpaces();
+      assert.equal(spaces.find((s) => s.id === 'general').defaultWake, true);
+      assert.equal(spaces.find((s) => s.id === 'absorbers').defaultWake, false);
+
+      // Mark ioDormant dormant and offlinePeer offline
+      store.db.prepare("UPDATE sessions SET status = 'dormant' WHERE handle = 'dormant-io'").run();
+      store.db.prepare("UPDATE sessions SET status = 'offline' WHERE handle = 'offline-peer'").run();
+
+      // Silent broadcast (inherits absorbers defaultWake: false) reaches active + dormant (skips offline)
+      const silentBroadcast = store.sendMessage(sender, {
+        space: 'absorbers',
+        broadcast: true,
+        text: 'Routine absorbers update',
+        clientMessageId: 'abs-note-1',
+      });
+      assert.equal(silentBroadcast.wake, false);
+      const byRecip = Object.fromEntries(silentBroadcast.deliveries.map((d) => [d.recipient, d]));
+      assert.deepEqual(Object.keys(byRecip).sort(), ['desktop-peer', 'dormant-io']);
+
+      // IO-capable dormant recipient is queued for PushDispatcher silent handoff; non-IO Desktop recipient is parked 'deferred'
+      assert.equal(byRecip['dormant-io'].state, 'queued');
+      assert.equal(byRecip['dormant-io'].wake, false);
+      assert.equal(byRecip['desktop-peer'].state, 'deferred');
+      assert.equal(byRecip['desktop-peer'].wake, false);
+      assert.equal(byRecip['desktop-peer'].deferred, true);
+
+      // Idempotency rejects changing wake on the same clientMessageId
+      assert.throws(
+        () => store.sendMessage(sender, {
+          space: 'absorbers',
+          broadcast: true,
+          wake: true,
+          text: 'Routine absorbers update',
+          clientMessageId: 'abs-note-1',
+        }),
+        (err) => err.code === 'CONFLICT' && err.status === 409
+      );
+
+      // Pull workers NEVER claim deferred silent deliveries, and 6h expiry NEVER fails them
+      assert.equal(store.claimDeliveries({ routeKinds: ['pull-antigravity'], owner: 'sidecar', limit: 10 }).length, 0);
+      const tenHoursAgo = new Date(Date.now() - 10 * 60 * 60 * 1000).toISOString();
+      store.db.prepare('UPDATE deliveries SET created_at = ? WHERE id = ?').run(tenHoursAgo, byRecip['desktop-peer'].deliveryId);
+      assert.equal(store.expireStaleDeliveries(Date.now()), 0);
+      assert.equal(store.readReceipt(sender, { messageId: silentBroadcast.messageId }).deliveries.find((d) => d.recipient === 'desktop-peer').state, 'deferred');
+
+      // Deferred silent delivery is readable via read_messages (with wake: false) and ackable
+      const desktopInbox = store.readMessages(desktopPeer, { unreadOnly: true });
+      assert.equal(desktopInbox.messages.length, 1);
+      assert.equal(desktopInbox.messages[0].wake, false);
+      assert.equal(desktopInbox.messages[0].state, 'deferred');
+      const batch = store.getReceiptsBatch([silentBroadcast.messageId]);
+      assert.equal(batch.receipts[silentBroadcast.messageId].wake, false);
+      assert.equal(batch.receipts[silentBroadcast.messageId].deliveries.find((d) => d.recipient === 'desktop-peer').deferred, true);
+      store.ackMessage(desktopPeer, { messageId: silentBroadcast.messageId });
+      assert.equal(store.getReceiptsBatch([silentBroadcast.messageId]).receipts[silentBroadcast.messageId].deliveries.find((d) => d.recipient === 'desktop-peer').deferred, false);
+
+      // Explicit wake: true overrides silent space default and targets ONLY active members on broadcast (skips dormant-io)
+      const urgentBroadcast = store.sendMessage(sender, {
+        space: 'absorbers',
+        broadcast: true,
+        wake: true,
+        text: 'Urgent absorbers alert!',
+      });
+      assert.equal(urgentBroadcast.wake, true);
+      assert.deepEqual(urgentBroadcast.deliveries.map((d) => d.recipient), ['desktop-peer']);
+      assert.equal(urgentBroadcast.deliveries[0].state, 'queued');
+
+      // Claiming silent IO delivery formats wakeText with silent footer and wake: false
+      const ioClaimed = store.claimDeliveries({ routeKinds: ['push-io-claude'], owner: 'dispatcher', limit: 5 });
+      assert.equal(ioClaimed.length, 1);
+      assert.equal(ioClaimed[0].wake, false);
+      assert.ok(ioClaimed[0].wakeText.includes('Silent note (deferred until this turn)'));
+
+      // Takeover onto a non-IO session preserves wake: false and parks transferred silent delivery as 'deferred' (no wake!)
+      store.completeLease(ioClaimed[0].deliveryId, ioClaimed[0].leaseId, { outcome: 'deferred', error: 'Test parked' });
+      const nonIoReplacement = {
+        vendor: 'antigravity',
+        nativeId: '55555555-5555-5555-5555-555555555555',
+        meta: { appDataDir: '/home/k/.gemini/antigravity', recordsDir: '/home/k/.gemini/antigravity/brain/55555555-5555-5555-5555-555555555555' },
+      };
+      const took = store.register(nonIoReplacement, {
+        handle: 'dormant-io',
+        description: 'Replacement on Desktop.',
+      });
+      assert.equal(took.transferredUnreadCount, 1);
+      const afterTakeover = store.readReceipt(sender, { messageId: silentBroadcast.messageId })
+        .deliveries.find((d) => d.recipient === 'dormant-io');
+      assert.equal(afterTakeover.wake, false);
+      assert.equal(afterTakeover.state, 'deferred');
+
+      // Rebinding a silent queued delivery onto a non-IO route parks it as 'deferred' instead of waking
+      const directSilent = store.sendMessage(sender, { recipients: ['sender-mgr'], wake: false, text: 'Self silent note' });
+      const nonIoTarget = { vendor: 'codex', nativeId: '66666666-6666-6666-6666-666666666666', meta: { ioGateway: false, codexApp: false } };
+      const rebound = store.rebindSession({
+        fromSessionKey: `antigravity:${sender.nativeId}`,
+        to: nonIoTarget,
+      });
+      assert.equal(rebound.rebound, true);
+      assert.equal(rebound.requeuedDeliveries, 0);
+      assert.equal(store.readReceipt(nonIoTarget, { messageId: directSilent.messageId }).deliveries[0].state, 'deferred');
+    } finally {
+      store.close();
+    }
+  });
 });

@@ -116,8 +116,11 @@ export class PushDispatcher {
   async #tryIoGateways(lane, envelope) {
     let anyUnreachable = false;
     let anyAuthError = false;
+    let anyUnsupported = false;
     let lastError = null;
     let lastAuthError = null;
+    let lastUnsupportedReason = null;
+    const wake = envelope.wake !== false;
     for (const gw of this.ioGateways) {
       if (!gw || (!gw.url && !gw.socketPath)) continue;
       const res = await this.ioNotify({
@@ -129,12 +132,25 @@ export class PushDispatcher {
         clientId: `junction:${envelope.deliveryId}`,
         input: envelope.wakeText,
         title: `Junction: ${envelope.senderHandle} (${envelope.space})`,
+        wake,
       });
       if (res.status === 'delivered') {
         return {
           outcome: 'delivered',
-          evidence: { source: 'io-gateway', gatewayUrl: res.gatewayUrl, lane, inputSeq: res.inputSeq },
+          evidence: {
+            source: 'io-gateway',
+            gatewayUrl: res.gatewayUrl,
+            lane,
+            inputSeq: res.inputSeq ?? null,
+            ...(res.deferred ? { deferred: true } : {}),
+            ...(typeof res.queuedCount === 'number' ? { queuedCount: res.queuedCount } : {}),
+          },
         };
+      }
+      if (res.status === 'unsupported') {
+        anyUnsupported = true;
+        lastUnsupportedReason = res.reason || 'IO gateway does not support silentNotify';
+        continue;
       }
       if (res.status === 'error') {
         anyUnreachable = true;
@@ -152,11 +168,26 @@ export class PushDispatcher {
         authError: anyAuthError,
       };
     }
+    if (anyUnsupported) {
+      return {
+        outcome: 'unsupported',
+        reason: lastUnsupportedReason,
+      };
+    }
     return { outcome: 'not_found' };
+  }
+
+  #deferSilent(envelope, reason) {
+    this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+      outcome: 'deferred',
+      error: reason || 'Silent delivery parked in Junction inbox (no silent-capable IO gateway owns this session)',
+      incrementAttempt: true,
+    });
   }
 
   async #dispatchOne(envelope) {
     const nextAttempt = envelope.attempt + 1;
+    const silent = envelope.wake === false;
     try {
       if (envelope.routeKind === 'push-io-codex') {
         const ioRes = this.ioGateways.length > 0
@@ -172,6 +203,10 @@ export class PushDispatcher {
             evidence: ioRes.evidence,
             incrementAttempt: true,
           });
+          return;
+        }
+        if (silent && (ioRes.outcome === 'unsupported' || ioRes.outcome === 'not_found')) {
+          this.#deferSilent(envelope, ioRes.reason);
           return;
         }
         if (ioRes.outcome === 'not_found') {
@@ -190,6 +225,10 @@ export class PushDispatcher {
       }
 
       if (envelope.routeKind === 'push-codex-cli') {
+        if (silent) {
+          this.#deferSilent(envelope, 'Silent delivery parked in Junction inbox (Codex CLI does not support no-wake delivery)');
+          return;
+        }
         const cliRes = await this.codexCliSend({
           threadId: envelope.nativeId,
           text: envelope.wakeText,
@@ -236,6 +275,10 @@ export class PushDispatcher {
           });
           return;
         }
+        if (silent && (ioRes.outcome === 'unsupported' || ioRes.outcome === 'not_found')) {
+          this.#deferSilent(envelope, ioRes.reason);
+          return;
+        }
         if (ioRes.outcome === 'not_found') {
           // If the conversation was reopened in Antigravity Desktop/CLI (or no IO gateway is configured),
           // fall back to pull-antigravity (which expires cleanly after 6h if vanished).
@@ -266,6 +309,10 @@ export class PushDispatcher {
             evidence: ioRes.evidence,
             incrementAttempt: true,
           });
+          return;
+        }
+        if (silent && (ioRes.outcome === 'unsupported' || ioRes.outcome === 'not_found')) {
+          this.#deferSilent(envelope, ioRes.reason);
           return;
         }
         if (ioRes.outcome === 'not_found') {
@@ -299,8 +346,12 @@ export class PushDispatcher {
           });
           return;
         }
-        if (ioRes.outcome === 'error' && (ioRes.authError || nextAttempt < 3)) {
-          // Never misroute on IO gateway auth/permission rejection; on transient
+        if (silent && (ioRes.outcome === 'unsupported' || ioRes.outcome === 'not_found')) {
+          this.#deferSilent(envelope, ioRes.reason);
+          return;
+        }
+        if (ioRes.outcome === 'error' && (silent || ioRes.authError || nextAttempt < 3)) {
+          // Never misroute on IO gateway auth/permission rejection or silent delivery; on transient
           // unavailability retry twice before falling back to Claude socket.
           this.#retryOrFail(envelope, nextAttempt, ioRes.reason);
           return;
@@ -328,6 +379,10 @@ export class PushDispatcher {
             evidence: ioRes.evidence,
             incrementAttempt: true,
           });
+          return;
+        }
+        if (silent && (ioRes.outcome === 'unsupported' || ioRes.outcome === 'not_found')) {
+          this.#deferSilent(envelope, ioRes.reason);
           return;
         }
         if (ioRes.outcome === 'error') {
@@ -374,8 +429,10 @@ export class PushDispatcher {
   #retryOrFail(envelope, nextAttempt, reason) {
     if (nextAttempt >= this.maxAttempts) {
       this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
-        outcome: 'failed',
-        error: reason || 'Delivery failed after maximum push retries',
+        outcome: envelope.wake === false ? 'deferred' : 'failed',
+        error: reason || (envelope.wake === false
+          ? 'Silent delivery parked in Junction inbox after maximum IO gateway retries'
+          : 'Delivery failed after maximum push retries'),
         incrementAttempt: true,
       });
       return;

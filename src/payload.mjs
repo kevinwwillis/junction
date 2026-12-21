@@ -29,11 +29,13 @@ export function formatWakePayload({
   text,
   replyTo = null,
   senderMeta = null,
+  wake = true,
 }) {
   const header = `${wakeMarker(messageId, deliveryId)} From ${senderHandle} in ${space}`;
   const replyLine = replyTo ? `\nReply-To: ${replyTo}` : '';
   const senderInfo = formatUnregisteredSenderNote(senderMeta);
   const senderLine = senderInfo ? `\nSender-Info: ${senderInfo.note}` : '';
+  const silentPrefix = wake === false ? 'Silent note (deferred until this turn) — ' : '';
   const ephemeralReplyHint = senderInfo
     ? (senderInfo.stateLabel === 'displaced'
         ? 'Sender has no active handle (displaced); replyTo wakes them directly without registering them.'
@@ -42,8 +44,8 @@ export function formatWakePayload({
 
   if (text.length < INLINE_CHAR_LIMIT) {
     const footer = ephemeralReplyHint
-      ? `(Acknowledge with ack_message(messageId="${messageId}") or reply with send_message(replyTo="${messageId}", ...). ${ephemeralReplyHint})`
-      : `(Acknowledge with ack_message(messageId="${messageId}") or reply with send_message(replyTo="${messageId}", ...).)`;
+      ? `(${silentPrefix}Acknowledge with ack_message(messageId="${messageId}") or reply with send_message(replyTo="${messageId}", ...). ${ephemeralReplyHint})`
+      : `(${silentPrefix}Acknowledge with ack_message(messageId="${messageId}") or reply with send_message(replyTo="${messageId}", ...).)`;
     return `${header}${replyLine}${senderLine}\n\n${text}\n\n${footer}`;
   }
 
@@ -51,7 +53,10 @@ export function formatWakePayload({
   const preview = singleLine.length > PREVIEW_CHAR_LIMIT
     ? `${singleLine.slice(0, PREVIEW_CHAR_LIMIT)}...`
     : singleLine;
-  const doorbellFooter = ephemeralReplyHint ? ` (${ephemeralReplyHint})` : '';
+  const doorbellNotes = [];
+  if (wake === false) doorbellNotes.push('Silent note, deferred until this turn.');
+  if (ephemeralReplyHint) doorbellNotes.push(ephemeralReplyHint);
+  const doorbellFooter = doorbellNotes.length > 0 ? ` (${doorbellNotes.join(' ')})` : '';
 
   return `${header}${replyLine}${senderLine}\nLong message (${text.length} chars). Preview: ${preview}\nCall read_messages(messageId="${messageId}") to read the full message, then ack_message(messageId="${messageId}").${doorbellFooter}`;
 }

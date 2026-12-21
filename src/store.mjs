@@ -31,6 +31,13 @@ export const VALID_ROUTE_KINDS = new Set([
   'pull-codex-app',
   'push-codex-cli',
 ]);
+export const IO_CAPABLE_ROUTES = new Set([
+  'push-io-antigravity',
+  'push-io-claude',
+  'push-io-codex',
+  'push-io-or-opencode',
+  'push-io-or-claude-socket',
+]);
 export const MAX_MESSAGE_BYTES = 65536;
 export const MAX_FEEDBACK_DETAILS_BYTES = 8192;
 export const MAX_RECEIPT_BATCH = 100;
@@ -266,6 +273,7 @@ export class JunctionStore {
       CREATE TABLE IF NOT EXISTS spaces (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
+        default_wake INTEGER NOT NULL DEFAULT 1,
         created_by TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
@@ -314,6 +322,7 @@ export class JunctionStore {
         space TEXT NOT NULL REFERENCES spaces(id),
         reply_to TEXT,
         broadcast INTEGER NOT NULL DEFAULT 0,
+        wake INTEGER NOT NULL DEFAULT 1,
         text TEXT NOT NULL,
         recipients_json TEXT NOT NULL,
         sender_meta_json TEXT,
@@ -332,6 +341,7 @@ export class JunctionStore {
         native_id TEXT NOT NULL,
         route_kind TEXT NOT NULL,
         recipient_meta_json TEXT,
+        wake INTEGER NOT NULL DEFAULT 1,
         state TEXT NOT NULL,
         attempt INTEGER NOT NULL DEFAULT 0,
         retry_at INTEGER NOT NULL DEFAULT 0,
@@ -370,12 +380,20 @@ export class JunctionStore {
       CREATE INDEX IF NOT EXISTS idx_feedback_status_created ON feedback(status, created_at DESC);
     `);
 
+    const spaceCols = new Set(this.db.prepare('PRAGMA table_info(spaces)').all().map((c) => c.name));
+    if (!spaceCols.has('default_wake')) {
+      this.db.exec('ALTER TABLE spaces ADD COLUMN default_wake INTEGER NOT NULL DEFAULT 1');
+    }
+
     const delCols = new Set(this.db.prepare('PRAGMA table_info(deliveries)').all().map((c) => c.name));
     if (!delCols.has('lease_prev_state')) {
       this.db.exec('ALTER TABLE deliveries ADD COLUMN lease_prev_state TEXT');
     }
     if (!delCols.has('recipient_meta_json')) {
       this.db.exec('ALTER TABLE deliveries ADD COLUMN recipient_meta_json TEXT');
+    }
+    if (!delCols.has('wake')) {
+      this.db.exec('ALTER TABLE deliveries ADD COLUMN wake INTEGER NOT NULL DEFAULT 1');
     }
     if (!delCols.has('sent_at')) {
       this.db.exec('ALTER TABLE deliveries ADD COLUMN sent_at TEXT');
@@ -415,6 +433,9 @@ export class JunctionStore {
     }
     if (!msgCols.has('sender_route_meta_json')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN sender_route_meta_json TEXT');
+    }
+    if (!msgCols.has('wake')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN wake INTEGER NOT NULL DEFAULT 1');
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status)');
 
@@ -681,11 +702,14 @@ export class JunctionStore {
         `).run(JSON.stringify(mergedMeta), nextPlatform, nextTitle, now, toSessionKey);
         const rerouted = this.db.prepare(`
           UPDATE deliveries
-          SET route_kind = ?, retry_at = 0, updated_at = ?
+          SET route_kind = ?,
+              state = CASE WHEN wake = 0 AND ? = 0 THEN 'deferred' ELSE 'queued' END,
+              retry_at = 0, updated_at = ?
           WHERE recipient_session_key = ?
             AND state = 'queued'
             AND route_kind != ?
-        `).run(nextRouteKind, now, toSessionKey, nextRouteKind).changes;
+        `).run(nextRouteKind, IO_CAPABLE_ROUTES.has(nextRouteKind) ? 1 : 0, now, toSessionKey, nextRouteKind).changes;
+        const requeued = IO_CAPABLE_ROUTES.has(nextRouteKind) ? rerouted : 0;
         return {
           rebound: false,
           reason: 'same_session',
@@ -693,7 +717,7 @@ export class JunctionStore {
           fromSessionKey,
           toSessionKey,
           retargetedDeliveries: rerouted,
-          requeuedDeliveries: rerouted,
+          requeuedDeliveries: requeued,
           agent: this.#sessionRow(toSessionKey),
         };
       }
@@ -767,10 +791,10 @@ export class JunctionStore {
       this.db.prepare('DELETE FROM space_members WHERE session_key = ?').run(fromSessionKey);
 
       // Retarget unacknowledged non-failed deliveries:
-      // - queued/leased/sent -> re-queued onto new lane so pending wakes reach it immediately
-      // - delivered -> kept 'delivered' (no duplicate wake spam) but retargeted so read_messages & ack_message work
+      // - queued/leased/sent -> re-queued onto new lane (or parked 'deferred' if silent & target is non-IO)
+      // - delivered/deferred -> keep state without duplicate wake spam, retargeted so read_messages & ack_message work
       const pending = this.db.prepare(`
-        SELECT id, message_id, state
+        SELECT id, message_id, state, wake
         FROM deliveries
         WHERE recipient_session_key = ?
           AND state NOT IN ('acknowledged', 'failed')
@@ -778,17 +802,28 @@ export class JunctionStore {
 
       let retargetedDeliveries = 0;
       let requeuedDeliveries = 0;
+      const toIsIoCapable = IO_CAPABLE_ROUTES.has(toRouteKind);
       for (const d of pending) {
         const duplicate = this.db.prepare(
           'SELECT 1 FROM deliveries WHERE message_id = ? AND recipient_session_key = ?'
         ).get(d.message_id, toSessionKey);
         if (duplicate) continue;
 
-        if (d.state === 'delivered') {
+        if (d.state === 'delivered' || d.state === 'deferred') {
           this.db.prepare(`
             UPDATE deliveries
             SET recipient_session_key = ?, vendor = ?, native_id = ?, route_kind = ?,
                 recipient_meta_json = NULL, updated_at = ?
+            WHERE id = ?
+          `).run(toSessionKey, toObj.vendor, toObj.nativeId, toRouteKind, now, d.id);
+          retargetedDeliveries += 1;
+        } else if (d.wake === 0 && !toIsIoCapable) {
+          this.db.prepare(`
+            UPDATE deliveries
+            SET recipient_session_key = ?, vendor = ?, native_id = ?, route_kind = ?,
+                recipient_meta_json = NULL, state = 'deferred', retry_at = 0,
+                lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL,
+                updated_at = ?
             WHERE id = ?
           `).run(toSessionKey, toObj.vendor, toObj.nativeId, toRouteKind, now, d.id);
           retargetedDeliveries += 1;
@@ -963,7 +998,7 @@ export class JunctionStore {
 
       if (displaced) {
         const unreadRows = this.db.prepare(`
-          SELECT d.id, d.message_id, m.space AS message_space
+          SELECT d.id, d.message_id, d.wake, m.space AS message_space
           FROM deliveries d
           JOIN messages m ON m.id = d.message_id
           WHERE d.recipient_session_key = ?
@@ -975,6 +1010,7 @@ export class JunctionStore {
         `).all(displaced.sessionKey, handle, sessionKey);
 
         const newRouteKind = initialRouteKind(vendor, nextMeta);
+        const newRouteIoCapable = IO_CAPABLE_ROUTES.has(newRouteKind);
         for (const oldDel of unreadRows) {
           const alreadyRecipient = this.db.prepare(
             'SELECT 1 FROM deliveries WHERE message_id = ? AND recipient_session_key = ?'
@@ -988,14 +1024,16 @@ export class JunctionStore {
 
           this.db.prepare('DELETE FROM deliveries WHERE id = ?').run(oldDel.id);
           const freshDeliveryId = randomUUID();
+          const delWake = oldDel.wake === 0 ? 0 : 1;
+          const delState = (delWake === 0 && !newRouteIoCapable) ? 'deferred' : 'queued';
           this.db.prepare(`
             INSERT INTO deliveries(
               id, message_id, recipient_session_key, recipient_handle, vendor, native_id,
-              route_kind, state, attempt, retry_at, created_at, updated_at
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, ?)
+              route_kind, wake, state, attempt, retry_at, created_at, updated_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
           `).run(
             freshDeliveryId, oldDel.message_id, sessionKey, handle, vendor, nativeId,
-            newRouteKind, now, now
+            newRouteKind, delWake, delState, now, now
           );
           transferredMessageIds.push(oldDel.message_id);
         }
@@ -1076,7 +1114,7 @@ export class JunctionStore {
   }
 
   manageSpace(caller, args = {}) {
-    requirePlainObject(args, ['action', 'space', 'name']);
+    requirePlainObject(args, ['action', 'space', 'name', 'defaultWake']);
     this.syncCallerMeta(caller);
     const sessionKey = sessionKeyOf(caller.vendor, caller.nativeId);
     const rawSelf = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(sessionKey);
@@ -1088,9 +1126,10 @@ export class JunctionStore {
     requireThat(self, 'Call register first before managing spaces', 'UNREGISTERED', 403);
 
     const action = requireString(args.action, 'action');
-    requireThat(['list', 'create', 'join', 'leave'].includes(action), 'action must be list, create, join, or leave');
+    requireThat(['list', 'create', 'join', 'leave', 'update'].includes(action), 'action must be list, create, join, leave, or update');
 
     if (action === 'list') {
+      requireThat(args.defaultWake === undefined, 'defaultWake is only valid for action "create" or "update"');
       return { spaces: this.listSpaces(), joined: self.spaces };
     }
 
@@ -1099,17 +1138,64 @@ export class JunctionStore {
 
     if (action === 'create') {
       const name = args.name !== undefined ? requireString(args.name, 'name', { min: 1, max: 120 }) : spaceId;
+      const requestedDefaultWake = args.defaultWake !== undefined
+        ? requireOptionalBoolean(args.defaultWake, true, 'defaultWake')
+        : true;
+      requireThat(
+        !(spaceId === DEFAULT_SPACE && requestedDefaultWake === false),
+        `Cannot set defaultWake: false on default space "${DEFAULT_SPACE}"`
+      );
       return this.transaction(() => {
         const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
         if (!existing) {
-          this.db.prepare('INSERT INTO spaces(id, name, created_by, created_at) VALUES(?, ?, ?, ?)')
-            .run(spaceId, name, sessionKey, now);
+          this.db.prepare('INSERT INTO spaces(id, name, default_wake, created_by, created_at) VALUES(?, ?, ?, ?, ?)')
+            .run(spaceId, name, requestedDefaultWake ? 1 : 0, sessionKey, now);
         }
         this.db.prepare('INSERT OR IGNORE INTO space_members(space_id, session_key, joined_at) VALUES(?, ?, ?)')
           .run(spaceId, sessionKey, now);
-        return { space: spaceId, name: existing?.name || name, created: !existing, joined: true };
+        return {
+          space: spaceId,
+          name: existing?.name || name,
+          defaultWake: existing ? Boolean(existing.default_wake) : requestedDefaultWake,
+          created: !existing,
+          joined: true,
+        };
       });
     }
+
+    if (action === 'update') {
+      requireThat(args.name !== undefined || args.defaultWake !== undefined, 'Provide name and/or defaultWake when updating a space');
+      const nextNameArg = args.name !== undefined ? requireString(args.name, 'name', { min: 1, max: 120 }) : null;
+      const nextDefaultWakeArg = args.defaultWake !== undefined
+        ? requireOptionalBoolean(args.defaultWake, true, 'defaultWake')
+        : null;
+      requireThat(
+        !(spaceId === DEFAULT_SPACE && nextDefaultWakeArg === false),
+        `Cannot set defaultWake: false on default space "${DEFAULT_SPACE}"`
+      );
+      return this.transaction(() => {
+        const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
+        requireThat(existing, `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
+        requireThat(
+          this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey),
+          `You must be a member of space "${spaceId}" to update it`,
+          'FORBIDDEN',
+          403
+        );
+        const nextName = nextNameArg !== null ? nextNameArg : existing.name;
+        const nextDefaultWake = nextDefaultWakeArg !== null ? nextDefaultWakeArg : Boolean(existing.default_wake);
+        this.db.prepare('UPDATE spaces SET name = ?, default_wake = ? WHERE id = ?')
+          .run(nextName, nextDefaultWake ? 1 : 0, spaceId);
+        return {
+          space: spaceId,
+          name: nextName,
+          defaultWake: nextDefaultWake,
+          updated: true,
+        };
+      });
+    }
+
+    requireThat(args.defaultWake === undefined, 'defaultWake is only valid for action "create" or "update"');
 
     if (action === 'join') {
       return this.transaction(() => {
@@ -1117,7 +1203,7 @@ export class JunctionStore {
         requireThat(existing, `Space "${spaceId}" does not exist. Create it first with action: "create".`, 'NOT_FOUND', 404);
         this.db.prepare('INSERT OR IGNORE INTO space_members(space_id, session_key, joined_at) VALUES(?, ?, ?)')
           .run(spaceId, sessionKey, now);
-        return { space: spaceId, name: existing.name, joined: true };
+        return { space: spaceId, name: existing.name, defaultWake: Boolean(existing.default_wake), joined: true };
       });
     }
 
@@ -1129,7 +1215,7 @@ export class JunctionStore {
 
   listSpaces() {
     return this.db.prepare(`
-      SELECT s.id, s.name, s.created_at, COUNT(m.session_key) AS member_count
+      SELECT s.id, s.name, s.default_wake, s.created_at, COUNT(m.session_key) AS member_count
       FROM spaces s
       LEFT JOIN space_members m ON m.space_id = s.id
       GROUP BY s.id
@@ -1137,6 +1223,7 @@ export class JunctionStore {
     `).all().map((r) => ({
       id: r.id,
       name: r.name,
+      defaultWake: Boolean(r.default_wake),
       memberCount: r.member_count,
       createdAt: r.created_at,
     }));
@@ -1226,7 +1313,7 @@ export class JunctionStore {
   }
 
   sendMessage(caller, args = {}) {
-    requirePlainObject(args, ['recipients', 'text', 'space', 'replyTo', 'broadcast', 'clientMessageId']);
+    requirePlainObject(args, ['recipients', 'text', 'space', 'replyTo', 'broadcast', 'clientMessageId', 'wake']);
     this.syncCallerMeta(caller);
     const senderKey = sessionKeyOf(caller.vendor, caller.nativeId);
     const rawSender = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(senderKey);
@@ -1247,6 +1334,7 @@ export class JunctionStore {
       ? requireString(args.clientMessageId, 'clientMessageId', { min: 1, max: 200 })
       : randomUUID();
     const broadcast = requireOptionalBoolean(args.broadcast, false, 'broadcast');
+    const requestedWake = args.wake !== undefined ? requireOptionalBoolean(args.wake, true, 'wake') : null;
 
     const result = this.transaction(() => {
       let spaceId = args.space !== undefined ? requireSlug(args.space, 'space') : DEFAULT_SPACE;
@@ -1303,7 +1391,9 @@ export class JunctionStore {
         throwUnregistered(`Unregistered sessions can only send to open-intake agents in space "${DEFAULT_SPACE}".`);
       }
 
-      requireThat(this.db.prepare('SELECT 1 FROM spaces WHERE id = ?').get(spaceId), `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
+      const spaceRow = this.db.prepare('SELECT id, default_wake FROM spaces WHERE id = ?').get(spaceId);
+      requireThat(spaceRow, `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
+      const wake = requestedWake !== null ? requestedWake : Boolean(spaceRow.default_wake);
       if (isRegisteredSender) {
         requireThat(
           this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, senderKey),
@@ -1404,6 +1494,7 @@ export class JunctionStore {
           && prior.space === spaceId
           && (prior.reply_to ?? null) === (replyTo ?? null)
           && Boolean(prior.broadcast) === broadcast
+          && Boolean(prior.wake) === wake
           && recipientsMatch;
         requireThat(same, 'clientMessageId was already used with a different payload', 'CONFLICT', 409);
         return {
@@ -1413,17 +1504,35 @@ export class JunctionStore {
       }
 
       if (broadcast) {
-        // Space broadcasts target active agents only (never waking dormant or offline agents).
-        const members = this.db.prepare(`
-          SELECT s.* FROM sessions s
-          JOIN space_members m ON m.session_key = s.session_key
-          WHERE m.space_id = ?
-            AND s.handle IS NOT NULL
-            AND s.status = 'active'
-            AND s.session_key != ?
-          ORDER BY s.session_key
-        `).all(spaceId, senderKey);
-        requireThat(members.length > 0, `No other active registered agents in space "${spaceId}" to broadcast to`, 'NOT_FOUND', 404);
+        // Waking broadcasts target active agents only (never waking dormant/offline agents).
+        // Silent broadcasts (wake: false) also reach dormant space members without waking them.
+        const members = wake
+          ? this.db.prepare(`
+              SELECT s.* FROM sessions s
+              JOIN space_members m ON m.session_key = s.session_key
+              WHERE m.space_id = ?
+                AND s.handle IS NOT NULL
+                AND s.status = 'active'
+                AND s.session_key != ?
+              ORDER BY s.session_key
+            `).all(spaceId, senderKey)
+          : this.db.prepare(`
+              SELECT s.* FROM sessions s
+              JOIN space_members m ON m.session_key = s.session_key
+              WHERE m.space_id = ?
+                AND s.handle IS NOT NULL
+                AND s.status IN ('active', 'dormant')
+                AND s.session_key != ?
+              ORDER BY s.session_key
+            `).all(spaceId, senderKey);
+        requireThat(
+          members.length > 0,
+          wake
+            ? `No other active registered agents in space "${spaceId}" to broadcast to`
+            : `No other active or dormant registered agents in space "${spaceId}" to broadcast to`,
+          'NOT_FOUND',
+          404
+        );
         resolvedTargets = members;
         recipientKeys = resolvedTargets.map((r) => r.session_key);
       }
@@ -1458,26 +1567,30 @@ export class JunctionStore {
       const senderHandle = isRegisteredSender ? sender.handle : senderKey;
 
       this.db.prepare(`
-        INSERT INTO messages(id, sender_session_key, sender_handle, client_key, space, reply_to, broadcast, text, recipients_json, sender_meta_json, sender_route_meta_json, created_at)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages(id, sender_session_key, sender_handle, client_key, space, reply_to, broadcast, wake, text, recipients_json, sender_meta_json, sender_route_meta_json, created_at)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         messageId, senderKey, senderHandle, clientKey, spaceId,
-        replyTo, broadcast ? 1 : 0, text, JSON.stringify(recipientKeys),
+        replyTo, broadcast ? 1 : 0, wake ? 1 : 0, text, JSON.stringify(recipientKeys),
         senderMeta ? JSON.stringify(senderMeta) : null, senderRouteMetaJson, now
       );
 
+      let queuedCount = 0;
       for (const target of resolvedTargets) {
         const meta = parseJsonObject(target.meta);
         const deliveryId = randomUUID();
+        const routeKind = initialRouteKind(target.vendor, meta);
+        const initialState = (!wake && !IO_CAPABLE_ROUTES.has(routeKind)) ? 'deferred' : 'queued';
+        if (initialState === 'queued') queuedCount += 1;
         this.db.prepare(`
           INSERT INTO deliveries(
             id, message_id, recipient_session_key, recipient_handle, vendor, native_id,
-            route_kind, recipient_meta_json, state, attempt, retry_at, created_at, updated_at
-          ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, ?)
+            route_kind, recipient_meta_json, wake, state, attempt, retry_at, created_at, updated_at
+          ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
         `).run(
           deliveryId, messageId, target.session_key, target.handle || target.session_key,
-          target.vendor, target.native_id, initialRouteKind(target.vendor, meta),
-          target.ephemeralMetaJson ?? null, now, now
+          target.vendor, target.native_id, routeKind,
+          target.ephemeralMetaJson ?? null, wake ? 1 : 0, initialState, now, now
         );
       }
 
@@ -1486,13 +1599,18 @@ export class JunctionStore {
       }
 
       return {
-        ...this.readReceipt(caller, { messageId }, { syncMeta: false }),
-        replayed: false,
+        receipt: {
+          ...this.readReceipt(caller, { messageId }, { syncMeta: false }),
+          replayed: false,
+        },
+        shouldNotifyDispatcher: queuedCount > 0,
       };
     });
 
-    this.events.emit('change');
-    return result;
+    if (result.shouldNotifyDispatcher) {
+      this.events.emit('change');
+    }
+    return result.receipt ?? result;
   }
 
   readMessages(caller, args = {}) {
@@ -1517,7 +1635,7 @@ export class JunctionStore {
       const messageId = requireString(args.messageId, 'messageId');
       rows = this.db.prepare(`
         SELECT d.id AS delivery_id, d.state, d.read_at, d.acked_at, d.created_at AS delivered_created_at,
-               m.id AS message_id, m.sender_handle, m.sender_session_key, m.sender_meta_json, m.space, m.reply_to, m.broadcast, m.text, m.created_at
+               m.id AS message_id, m.sender_handle, m.sender_session_key, m.sender_meta_json, m.space, m.reply_to, m.broadcast, m.wake, m.text, m.created_at
         FROM deliveries d
         JOIN messages m ON m.id = d.message_id
         WHERE d.recipient_session_key = ? AND m.id = ?
@@ -1535,7 +1653,7 @@ export class JunctionStore {
       params.push(limit);
       rows = this.db.prepare(`
         SELECT d.id AS delivery_id, d.state, d.read_at, d.acked_at, d.created_at AS delivered_created_at,
-               m.id AS message_id, m.sender_handle, m.sender_session_key, m.sender_meta_json, m.space, m.reply_to, m.broadcast, m.text, m.created_at
+               m.id AS message_id, m.sender_handle, m.sender_session_key, m.sender_meta_json, m.space, m.reply_to, m.broadcast, m.wake, m.text, m.created_at
         FROM deliveries d
         JOIN messages m ON m.id = d.message_id
         WHERE ${clauses.join(' AND ')}
@@ -1585,6 +1703,7 @@ export class JunctionStore {
           space: r.space,
           replyTo: r.reply_to,
           broadcast: Boolean(r.broadcast),
+          wake: r.wake !== 0,
           text: r.text,
           state: r.state,
           createdAt: r.created_at,
@@ -1670,6 +1789,7 @@ export class JunctionStore {
       ...(senderMeta ? { senderMeta } : {}),
       replyTo: message.reply_to,
       broadcast: Boolean(message.broadcast),
+      wake: message.wake !== 0,
       createdAt: message.created_at,
       deliveries: deliveries.map((d) => ({
         deliveryId: d.id,
@@ -1677,6 +1797,8 @@ export class JunctionStore {
         recipientSessionKey: d.recipient_session_key,
         vendor: d.vendor,
         routeKind: d.route_kind,
+        wake: d.wake !== 0,
+        deferred: Boolean(d.state === 'deferred' || (d.wake === 0 && d.state === 'delivered')),
         state: d.state,
         attempt: d.attempt,
         evidence: d.evidence ? JSON.parse(d.evidence) : null,
@@ -1714,14 +1836,14 @@ export class JunctionStore {
     this.reclaimExpiredLeases();
     const placeholders = uniqueIds.map(() => '?').join(',');
     const messageRows = this.db.prepare(`
-      SELECT id, space, sender_handle, reply_to, broadcast, created_at
+      SELECT id, space, sender_handle, reply_to, broadcast, wake, created_at
       FROM messages
       WHERE id IN (${placeholders})
     `).all(...uniqueIds);
 
     const deliveryRows = this.db.prepare(`
       SELECT id, message_id, recipient_handle, recipient_session_key, vendor, route_kind,
-             state, attempt, created_at, sent_at, delivered_at, read_at, acked_at, updated_at
+             wake, state, attempt, created_at, sent_at, delivered_at, read_at, acked_at, updated_at
       FROM deliveries
       WHERE message_id IN (${placeholders})
       ORDER BY message_id ASC, recipient_handle ASC, id ASC
@@ -1740,6 +1862,8 @@ export class JunctionStore {
         recipientSessionKey: d.recipient_session_key,
         vendor: d.vendor,
         routeKind: d.route_kind,
+        wake: d.wake !== 0,
+        deferred: Boolean(d.state === 'deferred' || (d.wake === 0 && d.state === 'delivered')),
         state: d.state,
         attempt: d.attempt,
         queuedAt: d.created_at,
@@ -1766,6 +1890,7 @@ export class JunctionStore {
         sender: m.sender_handle,
         replyTo: m.reply_to,
         broadcast: Boolean(m.broadcast),
+        wake: m.wake !== 0,
         createdAt: m.created_at,
         deliveries: deliveriesByMessage.get(id) || [],
       };
@@ -2144,6 +2269,7 @@ export class JunctionStore {
 
   #formatEnvelope(row, meta) {
     const senderMeta = row.sender_meta_json ? parseJsonObject(row.sender_meta_json) : null;
+    const wake = row.wake !== 0;
     const wakeText = formatWakePayload({
       messageId: row.message_id,
       deliveryId: row.id,
@@ -2152,6 +2278,7 @@ export class JunctionStore {
       text: row.text,
       replyTo: row.reply_to,
       senderMeta,
+      wake,
     });
     return {
       deliveryId: row.id,
@@ -2166,6 +2293,7 @@ export class JunctionStore {
       routeKind: row.route_kind,
       space: row.space,
       replyTo: row.reply_to,
+      wake,
       attempt: row.attempt,
       state: row.state,
       leaseId: row.lease_id,
@@ -2227,9 +2355,11 @@ export class JunctionStore {
       this.reclaimExpiredLeases(nowMs);
 
       const states = includeSentBool ? ['queued', 'sent'] : ['queued'];
+      const ioRouteSql = [...IO_CAPABLE_ROUTES].map((r) => `'${r}'`).join(',');
       const clauses = [
         `d.state IN (${states.map(() => '?').join(',')})`,
         `d.route_kind IN (${routeKinds.map(() => '?').join(',')})`,
+        `(d.wake = 1 OR d.route_kind IN (${ioRouteSql}))`,
         'd.retry_at <= ?',
       ];
       const params = [...states, ...routeKinds, nowMs];
@@ -2294,7 +2424,7 @@ export class JunctionStore {
     incrementAttempt = false,
   }) {
     requireThat(
-      ['sent', 'delivered', 'queued', 'failed'].includes(outcome),
+      ['sent', 'delivered', 'queued', 'deferred', 'failed'].includes(outcome),
       `Invalid lease outcome: ${outcome}`
     );
     const boundedRetryMs = requireInt(retryAfterMs, 0, 0, 86_400_000, 'retryAfterMs');

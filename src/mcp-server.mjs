@@ -94,13 +94,14 @@ export const JUNCTION_V2_TOOLS = [
   ),
   toolDef(
     'send_message',
-    'Send a message to one or more registered agents (by handle or sessionKey), reply to a message, or broadcast to active agents in a space. Short messages (<1,500 chars) wake the recipient with the full text inline; longer messages (up to 64 KB) send a doorbell with a preview. Unregistered callers may send direct messages (and replyTo replies from them) in space "general" only to recipients registered with allowUnregisteredSenders: true; those managers can replyTo to wake the unregistered sender natively without registering them.',
+    'Send a message to one or more registered agents (by handle or sessionKey), reply to a message, or broadcast to agents in a space. Short messages (<1,500 chars) wake the recipient with the full text inline; longer messages (up to 64 KB) send a doorbell with a preview. Set wake: false (or send to a space with defaultWake: false) to queue silently without waking idle sessions or interrupting active turns (deferred until the recipient\'s next turn on IO, or parked in Junction inbox for read_messages on non-IO runtimes; explicit wake: true overrides a silent space default). Unregistered callers may send direct messages (and replyTo replies from them) in space "general" only to recipients registered with allowUnregisteredSenders: true; those managers can replyTo to wake the unregistered sender natively without registering them.',
     {
       recipients: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 64, description: 'Recipient handles or sessionKeys (can reach both active and dormant agents). Omit when using broadcast: true or replying to the original sender.' },
       text: { type: 'string', minLength: 1, maxLength: 65536, description: 'Message text (up to 64 KB).' },
       space: { type: 'string', description: 'Target space ID (defaults to "general", or inferred from replyTo).' },
       replyTo: { type: 'string', description: 'Optional messageId being replied to.' },
-      broadcast: { type: 'boolean', description: 'Send to all other active registered members in the space (skips dormant/offline agents).' },
+      broadcast: { type: 'boolean', description: 'Send to all other active registered members in the space (when wake is false, also queues silently for dormant members; skips offline/deregistered agents).' },
+      wake: { type: 'boolean', description: 'Whether to wake idle recipients (defaults to the target space\'s defaultWake, which is true unless configured false). Set false for silent/no-wake delivery; set true to override a silent space default for urgent messages.' },
       clientMessageId: { type: 'string', description: 'Optional idempotency key for safe retries.' },
     },
     ['text']
@@ -126,7 +127,7 @@ export const JUNCTION_V2_TOOLS = [
   ),
   toolDef(
     'read_receipt',
-    'Inspect per-recipient delivery states (queued, leased, sent, delivered, acknowledged, failed) and diagnostics for a message you sent or received.',
+    'Inspect per-recipient delivery states (queued, leased, sent, delivered, deferred, acknowledged, failed) and diagnostics for a message you sent or received.',
     {
       messageId: { type: 'string', description: 'Message ID to inspect.' },
     },
@@ -134,11 +135,12 @@ export const JUNCTION_V2_TOOLS = [
   ),
   toolDef(
     'manage_space',
-    'List, create, join, or leave named Junction spaces.',
+    'List, create, join, leave, or update named Junction spaces (including optional defaultWake: false for silent-by-default spaces).',
     {
-      action: { type: 'string', enum: ['list', 'create', 'join', 'leave'] },
-      space: { type: 'string', description: 'Space ID (required for create, join, leave).' },
-      name: { type: 'string', description: 'Optional display name when creating a space.' },
+      action: { type: 'string', enum: ['list', 'create', 'join', 'leave', 'update'] },
+      space: { type: 'string', description: 'Space ID (required for create, join, leave, update).' },
+      name: { type: 'string', description: 'Optional display name when creating or updating a space.' },
+      defaultWake: { type: 'boolean', description: 'Optional default wake behavior for messages in this space (default true; valid on create/update; cannot be set false on "general").' },
     },
     ['action']
   ),

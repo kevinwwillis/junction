@@ -615,4 +615,129 @@ describe('PushDispatcher (IO Prod + Standalone OpenCode)', () => {
     assert.equal(noGwDel.state, 'queued');
     assert.equal(noGwDel.routeKind, 'pull-antigravity');
   });
+
+  it('probes notify/capabilities fail-closed for silent wake:false deliveries and never wakes unsupported or non-IO routes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'junction-v2-silent-push-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new JunctionStore(join(dir, 'junction.db'));
+    cleanups.push(() => store.close());
+
+    const sender = { vendor: 'antigravity', nativeId: '11111111-1111-1111-1111-111111111111', meta: { ioGateway: true } };
+    const ioClaude = { vendor: 'claude-code', nativeId: '22222222-2222-2222-2222-222222222222', meta: { ioGateway: true } };
+    const standaloneOc = { vendor: 'opencode', nativeId: 'ses_standalone_silent' };
+    const ioAgy = {
+      vendor: 'antigravity',
+      nativeId: '33333333-3333-3333-3333-333333333333',
+      meta: { ioGateway: true, appDataDir: '/home/k/.gemini/antigravity', recordsDir: '/home/k/.gemini/antigravity/brain/33333333-3333-3333-3333-333333333333' },
+    };
+
+    store.register(sender, { handle: 'sender', description: 'Sender.' });
+    store.register(ioClaude, { handle: 'io-claude', description: 'IO Claude peer.' });
+    store.register(standaloneOc, { handle: 'standalone-oc', description: 'Standalone OpenCode peer.' });
+    store.register(ioAgy, { handle: 'io-agy', description: 'IO Antigravity peer.' });
+
+    // 1. Silent-capable Unix socket gateway: responds to notify/capabilities with silentNotify: true,
+    // accepts input/notify(wake: false) with deferred: true + queuedCount, returns 404 for standalone-oc.
+    const capSock = join(dir, 'capable.sock');
+    const capFrames = [];
+    const capServer = createServer();
+    const capWss = new WebSocketServer({ server: capServer });
+    capWss.on('connection', (ws) => {
+      ws.on('message', (buf) => {
+        const msg = JSON.parse(buf.toString('utf8'));
+        capFrames.push(msg);
+        if (msg.method === 'notify/capabilities') {
+          ws.send(JSON.stringify({ id: msg.id, result: { ok: true, capabilities: { silentNotify: true } } }));
+          return;
+        }
+        if (msg.method === 'input/notify') {
+          if (msg.params.nativeId === ioClaude.nativeId) {
+            ws.send(JSON.stringify({
+              id: msg.id,
+              result: { sessionId: 'chat-1', inputSeq: 12, deferred: true, queuedCount: 3 },
+            }));
+          } else {
+            ws.send(JSON.stringify({ id: msg.id, error: { code: 404, message: 'not found' } }));
+          }
+        }
+      });
+    });
+    await new Promise((resolve) => capServer.listen(capSock, resolve));
+    cleanups.push(async () => {
+      capWss.close();
+      await new Promise((resolve) => capServer.close(resolve));
+    });
+
+    let opencodeCalls = 0;
+    const silentSent = store.sendMessage(sender, {
+      recipients: ['io-claude', 'standalone-oc'],
+      wake: false,
+      text: 'Silent batch update',
+    });
+    const capDispatcher = new PushDispatcher(store, {
+      ioGateways: [{ socketPath: capSock }],
+      opencodeSend: async () => { opencodeCalls += 1; return { status: 'delivered' }; },
+    });
+    await capDispatcher.pump();
+
+    // io-claude handed off cleanly with wake:false and deferred:true evidence
+    const capReceipt = store.readReceipt(sender, { messageId: silentSent.messageId });
+    const byHandle = Object.fromEntries(capReceipt.deliveries.map((d) => [d.recipient, d]));
+    assert.equal(byHandle['io-claude'].state, 'delivered');
+    assert.equal(byHandle['io-claude'].wake, false);
+    assert.equal(byHandle['io-claude'].deferred, true);
+    assert.equal(byHandle['io-claude'].evidence.deferred, true);
+    assert.equal(byHandle['io-claude'].evidence.queuedCount, 3);
+    const notifyFrame = capFrames.find((f) => f.method === 'input/notify' && f.params.nativeId === ioClaude.nativeId);
+    assert.equal(notifyFrame.params.wake, false);
+    assert.ok(capFrames.some((f) => f.method === 'notify/capabilities'));
+
+    // standalone-oc got 404 from IO gateway -> parked as 'deferred' and NEVER called opencodeSend!
+    assert.equal(opencodeCalls, 0);
+    assert.equal(byHandle['standalone-oc'].state, 'deferred');
+    assert.equal(byHandle['standalone-oc'].deferred, true);
+
+    // 2. Older IO gateway that rejects notify/capabilities with 403 -> NEVER receives input/notify,
+    // and push-io-antigravity parks as 'deferred' without falling back to pull-antigravity!
+    const oldSock = join(dir, 'old.sock');
+    const oldFrames = [];
+    const oldServer = createServer();
+    const oldWss = new WebSocketServer({ server: oldServer });
+    oldWss.on('connection', (ws) => {
+      ws.on('message', (buf) => {
+        const msg = JSON.parse(buf.toString('utf8'));
+        oldFrames.push(msg);
+        if (msg.method === 'notify/capabilities') {
+          ws.send(JSON.stringify({ id: msg.id, error: { code: 403, message: 'Method not allowed on notify socket' } }));
+          return;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { inputSeq: 99 } }));
+      });
+    });
+    await new Promise((resolve) => oldServer.listen(oldSock, resolve));
+    cleanups.push(async () => {
+      oldWss.close();
+      await new Promise((resolve) => oldServer.close(resolve));
+    });
+
+    const oldSent = store.sendMessage(sender, { recipients: ['io-agy'], wake: false, text: 'Must not wake older gateway' });
+    const oldDispatcher = new PushDispatcher(store, { ioGateways: [{ socketPath: oldSock }] });
+    await oldDispatcher.pump();
+
+    assert.equal(oldFrames.length, 1);
+    assert.equal(oldFrames[0].method, 'notify/capabilities');
+    const oldDel = store.readReceipt(sender, { messageId: oldSent.messageId }).deliveries[0];
+    assert.equal(oldDel.state, 'deferred');
+    assert.equal(oldDel.routeKind, 'push-io-antigravity');
+    assert.match(oldDel.error, /notify\/capabilities/);
+
+    // 3. Normal wake: true message skips notify/capabilities and omits wake param (backward compatible)
+    oldFrames.length = 0;
+    const wakeSent = store.sendMessage(sender, { recipients: ['io-agy'], wake: true, text: 'Normal wake' });
+    await oldDispatcher.pump();
+    assert.equal(oldFrames.length, 1);
+    assert.equal(oldFrames[0].method, 'input/notify');
+    assert.equal('wake' in oldFrames[0].params, false);
+    assert.equal(store.readReceipt(sender, { messageId: wakeSent.messageId }).deliveries[0].state, 'delivered');
+  });
 });
