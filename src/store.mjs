@@ -700,23 +700,31 @@ export class JunctionStore {
           SET meta = ?, platform = ?, session_title = ?, status = 'active', last_seen_at = ?
           WHERE session_key = ?
         `).run(JSON.stringify(mergedMeta), nextPlatform, nextTitle, now, toSessionKey);
-        const rerouted = this.db.prepare(`
+        const nextIsIoCapable = IO_CAPABLE_ROUTES.has(nextRouteKind);
+        const deferredCount = nextIsIoCapable
+          ? 0
+          : this.db.prepare(`
+              UPDATE deliveries
+              SET route_kind = ?, state = 'deferred', retry_at = 0, updated_at = ?
+              WHERE recipient_session_key = ?
+                AND state = 'queued'
+                AND wake = 0
+                AND route_kind != ?
+            `).run(nextRouteKind, now, toSessionKey, nextRouteKind).changes;
+        const requeued = this.db.prepare(`
           UPDATE deliveries
-          SET route_kind = ?,
-              state = CASE WHEN wake = 0 AND ? = 0 THEN 'deferred' ELSE 'queued' END,
-              retry_at = 0, updated_at = ?
+          SET route_kind = ?, retry_at = 0, updated_at = ?
           WHERE recipient_session_key = ?
             AND state = 'queued'
             AND route_kind != ?
-        `).run(nextRouteKind, IO_CAPABLE_ROUTES.has(nextRouteKind) ? 1 : 0, now, toSessionKey, nextRouteKind).changes;
-        const requeued = IO_CAPABLE_ROUTES.has(nextRouteKind) ? rerouted : 0;
+        `).run(nextRouteKind, now, toSessionKey, nextRouteKind).changes;
         return {
           rebound: false,
           reason: 'same_session',
           handle: oldRow.handle,
           fromSessionKey,
           toSessionKey,
-          retargetedDeliveries: rerouted,
+          retargetedDeliveries: deferredCount + requeued,
           requeuedDeliveries: requeued,
           agent: this.#sessionRow(toSessionKey),
         };

@@ -387,10 +387,9 @@ export async function sendIoGatewayNotify({
           });
         } else {
           finish({
-            status: 'error',
+            status: 'unsupported',
             reason: 'IO gateway silent notify reply missing deferred: true',
             gatewayUrl: target.url,
-            authError: false,
           });
         }
         return;
