@@ -1,6 +1,8 @@
 import { createServer } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { JunctionError, requirePlainObject, requireString, requireThat } from './errors.mjs';
+import { createJunctionMcpServer, envFromMcpHttpHeaders } from './mcp-server.mjs';
 
 export const MAX_BODY_BYTES = 256 * 1024; // 256 KiB transport cap (accommodates 64 KiB UTF-8 body + JSON framing)
 
@@ -31,12 +33,45 @@ async function readJsonBody(req) {
   }
 }
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, extraHeaders = null) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
+    ...(extraHeaders || {}),
   });
   res.end(JSON.stringify(data));
+}
+
+function dispatchJunctionRpc(store, method, caller, args) {
+  switch (method) {
+    case 'register':
+      return store.register(caller, args);
+    case 'unregister':
+      return store.unregister(caller, args);
+    case 'list_agents':
+      return store.listAgents(caller, args);
+    case 'send_message':
+      return store.sendMessage(caller, args);
+    case 'read_messages':
+      return store.readMessages(caller, args);
+    case 'ack_message':
+      return store.ackMessage(caller, args);
+    case 'read_receipt':
+      return store.readReceipt(caller, args);
+    case 'manage_space':
+      return store.manageSpace(caller, args);
+    case 'feedback':
+      return store.submitFeedback(caller, args);
+    default:
+      throw new JunctionError('INVALID_ARGUMENT', `Unknown RPC method: ${method}`, 400);
+  }
+}
+
+function normalizeMcpAcceptHeader(req) {
+  const raw = typeof req.headers.accept === 'string' ? req.headers.accept.trim() : '';
+  if (!raw || raw.includes('*/*') || raw.includes('application/json')) {
+    req.headers.accept = 'application/json, text/event-stream';
+  }
 }
 
 function parseCaller(body) {
@@ -49,7 +84,12 @@ function parseCaller(body) {
   return { vendor, nativeId, meta };
 }
 
-export function createJunctionHttpServer(store, { token, log = () => {} } = {}) {
+export function createJunctionHttpServer(store, {
+  token,
+  claudeBindings = null,
+  getClaudeBindings = null,
+  log = () => {},
+} = {}) {
   requireThat(typeof token === 'string' && token.length >= 16, 'Server token must be at least 16 characters');
 
   return createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, async (req, res) => {
@@ -63,6 +103,51 @@ export function createJunctionHttpServer(store, { token, log = () => {} } = {}) 
 
       const url = new URL(req.url || '/', 'http://127.0.0.1');
       const path = url.pathname;
+
+      if (path === '/mcp') {
+        if (req.method !== 'POST') {
+          return sendJson(
+            res,
+            405,
+            { error: { code: 'METHOD_NOT_ALLOWED', message: 'Stateless MCP endpoint accepts POST only' } },
+            { allow: 'POST' }
+          );
+        }
+        const parsedBody = await readJsonBody(req);
+        normalizeMcpAcceptHeader(req);
+        const mcpEnv = envFromMcpHttpHeaders(req.headers);
+        const mcpServer = createJunctionMcpServer({
+          claudeBindings,
+          getClaudeBindings,
+          codexAppAvailable: false,
+          env: mcpEnv,
+          dispatchRpc: ({ method, caller, args }) => {
+            const rpcStarted = performance.now();
+            const result = dispatchJunctionRpc(store, method, caller, args);
+            log({
+              event: 'rpc.ok',
+              transport: 'mcp-http',
+              method,
+              vendor: caller.vendor,
+              durationMs: Math.round(performance.now() - rpcStarted),
+            });
+            return result;
+          },
+        });
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+          enableJsonResponse: true,
+        });
+        res.setHeader('cache-control', 'no-store');
+        await mcpServer.connect(transport);
+        try {
+          await transport.handleRequest(req, res, parsedBody);
+        } finally {
+          await transport.close().catch(() => {});
+          await mcpServer.close().catch(() => {});
+        }
+        return;
+      }
 
       if (req.method === 'GET' && path === '/health') {
         return sendJson(res, 200, store.health());
@@ -153,38 +238,7 @@ export function createJunctionHttpServer(store, { token, log = () => {} } = {}) 
         const caller = parseCaller(body);
         const args = body.args === undefined ? {} : body.args;
 
-        let result;
-        switch (method) {
-          case 'register':
-            result = store.register(caller, args);
-            break;
-          case 'unregister':
-            result = store.unregister(caller, args);
-            break;
-          case 'list_agents':
-            result = store.listAgents(caller, args);
-            break;
-          case 'send_message':
-            result = store.sendMessage(caller, args);
-            break;
-          case 'read_messages':
-            result = store.readMessages(caller, args);
-            break;
-          case 'ack_message':
-            result = store.ackMessage(caller, args);
-            break;
-          case 'read_receipt':
-            result = store.readReceipt(caller, args);
-            break;
-          case 'manage_space':
-            result = store.manageSpace(caller, args);
-            break;
-          case 'feedback':
-            result = store.submitFeedback(caller, args);
-            break;
-          default:
-            throw new JunctionError('INVALID_ARGUMENT', `Unknown RPC method: ${method}`, 400);
-        }
+        const result = dispatchJunctionRpc(store, method, caller, args);
         log({ event: 'rpc.ok', method, vendor: caller.vendor, durationMs: Math.round(performance.now() - started) });
         return sendJson(res, 200, result);
       }
@@ -229,6 +283,7 @@ export function createJunctionHttpServer(store, { token, log = () => {} } = {}) 
         durationMs: Math.round(performance.now() - started),
         ...(!isKnown ? { detail: String(error?.message || error).slice(0, 300) } : {}),
       });
+      if (res.headersSent || res.writableEnded) return;
       return sendJson(res, status, { error: { code, message } });
     }
   });

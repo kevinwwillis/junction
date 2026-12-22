@@ -409,9 +409,67 @@ export async function callJunctionRpc({ url, token, method, caller, args = {}, f
   return parsed;
 }
 
+function firstHeaderValue(headers, name) {
+  if (!headers || typeof headers !== 'object') return '';
+  const raw = headers[name];
+  if (typeof raw === 'string') return raw.trim();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === 'string' && item.trim()) return item.trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * Maps trusted authenticated IO HTTP headers on `POST /mcp` into the same
+ * `IO_GATEWAY_*` env keys consumed by `resolveCallerIdentity`.
+ */
+export function envFromMcpHttpHeaders(headers = {}) {
+  const env = {};
+  const channel = firstHeaderValue(headers, 'x-io-gateway-channel');
+  const notifySocket = firstHeaderValue(headers, 'x-io-gateway-notify-socket');
+  const ioFlag = firstHeaderValue(headers, 'x-io-gateway');
+  if (channel) {
+    env.IO_GATEWAY_CHANNEL = channel;
+  } else if (isTruthyEnvFlag(ioFlag)) {
+    env.IO_GATEWAY_CHANNEL = '1';
+  }
+  if (notifySocket) {
+    env.IO_GATEWAY_NOTIFY_SOCKET = notifySocket;
+  }
+  const chatId = firstHeaderValue(headers, 'x-io-gateway-chat-id');
+  if (chatId) {
+    env.IO_GATEWAY_CHAT_ID = chatId;
+  }
+  const ephemeral = firstHeaderValue(headers, 'x-io-gateway-ephemeral');
+  if (ephemeral) {
+    env.IO_GATEWAY_EPHEMERAL = ephemeral;
+  }
+  const titleB64 = firstHeaderValue(headers, 'x-io-gateway-session-title-b64');
+  if (titleB64 && titleB64.length <= 1024) {
+    try {
+      const decoded = Buffer.from(titleB64, 'base64').toString('utf8').trim();
+      if (decoded && !decoded.includes('\0')) {
+        env.IO_GATEWAY_SESSION_TITLE = decoded.slice(0, 200);
+      }
+    } catch {
+      // ignore malformed base64 title header
+    }
+  }
+  if (!env.IO_GATEWAY_SESSION_TITLE) {
+    const title = firstHeaderValue(headers, 'x-io-gateway-session-title');
+    if (title) {
+      env.IO_GATEWAY_SESSION_TITLE = title.slice(0, 200);
+    }
+  }
+  return env;
+}
+
 export function createJunctionMcpServer({
-  junctionUrl,
-  token,
+  junctionUrl = null,
+  token = null,
+  dispatchRpc = null,
   claudeBindings = null,
   getClaudeBindings = null,
   codexAppAvailable = null,
@@ -433,14 +491,16 @@ export function createJunctionMcpServer({
     const requestMeta = request.params._meta ?? extra?._meta ?? {};
     try {
       const caller = resolveCallerIdentity(requestMeta, { claudeBindings, getClaudeBindings, codexAppAvailable, env });
-      const result = await callJunctionRpc({
-        url: junctionUrl,
-        token,
-        method,
-        caller,
-        args,
-        fetchImpl,
-      });
+      const result = typeof dispatchRpc === 'function'
+        ? await dispatchRpc({ method, caller, args })
+        : await callJunctionRpc({
+            url: junctionUrl,
+            token,
+            method,
+            caller,
+            args,
+            fetchImpl,
+          });
       return {
         content: [{ type: 'text', text: JSON.stringify(result) }],
       };

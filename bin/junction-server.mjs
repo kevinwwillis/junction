@@ -4,7 +4,7 @@ import { JunctionStore } from '../src/store.mjs';
 import { createJunctionHttpServer } from '../src/http.mjs';
 import { PushDispatcher } from '../src/push-dispatcher.mjs';
 import { LivenessMonitor } from '../src/liveness-monitor.mjs';
-import { defaultClaudeBindingsPath } from '../src/claude-bindings.mjs';
+import { ClaudeBindingStore, defaultClaudeBindingsPath } from '../src/claude-bindings.mjs';
 
 const args = new Set(process.argv.slice(2));
 const cfg = args.has('--init') ? initConfig() : loadConfig();
@@ -19,8 +19,17 @@ const log = (entry) => {
   process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), ...entry })}\n`);
 };
 
+const claudeBindingsPath = defaultClaudeBindingsPath(cfg.stateDir);
+let claudeBindings = null;
+const getClaudeBindings = () => {
+  if (!claudeBindings) {
+    claudeBindings = new ClaudeBindingStore(claudeBindingsPath);
+  }
+  return claudeBindings;
+};
+
 const store = new JunctionStore(cfg.dbPath);
-const server = createJunctionHttpServer(store, { token: cfg.token, log });
+const server = createJunctionHttpServer(store, { token: cfg.token, getClaudeBindings, log });
 const dispatcher = new PushDispatcher(store, {
   ioGateways: cfg.ioGateways,
   opencodeServiceFile: cfg.opencodeServiceFile,
@@ -29,7 +38,7 @@ const dispatcher = new PushDispatcher(store, {
   log,
 });
 const livenessMonitor = new LivenessMonitor(store, {
-  claudeBindingsPath: defaultClaudeBindingsPath(cfg.stateDir),
+  claudeBindingsPath,
   ioGateways: cfg.ioGateways,
   opencodeServiceFile: cfg.opencodeServiceFile,
   log,
@@ -56,6 +65,7 @@ async function shutdown(signal) {
   await dispatcher.stop();
   server.closeIdleConnections?.();
   await new Promise((resolve) => server.close(resolve));
+  try { claudeBindings?.close(); } catch { /* ignore */ }
   store.close();
   log({ event: 'server.stopped' });
   process.exit(0);

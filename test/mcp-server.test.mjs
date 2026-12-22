@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { JunctionStore } from '../src/store.mjs';
 import { createJunctionHttpServer } from '../src/http.mjs';
@@ -382,6 +383,216 @@ describe('MCP server identity resolution and live MCP transport', () => {
     assert.equal(healthBody.openFeedback, 4);
 
     // Missing metadata fails closed
+    const unverified = await client.callTool({ name: 'list_agents', arguments: {} });
+    assert.equal(unverified.isError, true);
+  });
+
+  it('serves stateless Streamable HTTP POST /mcp directly in junction-server with auth, Origin, 405, Accept tolerance, and all 4 vendors', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'junction-v2-mcp-http-'));
+    const store = new JunctionStore(join(dir, 'junction.db'));
+    const bindings = new ClaudeBindingStore(join(dir, 'claude.db'));
+    const token = 'mcp-http-secret-token-0123456789';
+    const httpServer = createJunctionHttpServer(store, { token, claudeBindings: bindings });
+    await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${httpServer.address().port}`;
+    const mcpUrl = `${url}/mcp`;
+
+    cleanups.push(async () => {
+      httpServer.closeIdleConnections?.();
+      await new Promise((resolve) => httpServer.close(resolve));
+      bindings.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const authHeaders = { authorization: `Bearer ${token}` };
+    const toolsListBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+
+    // 1. Auth, Origin, 405 Allow: POST, 415 Content-Type, 413 payload cap, and Accept tolerance
+    assert.equal((await fetch(mcpUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: toolsListBody })).status, 401);
+    assert.equal((await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { ...authHeaders, origin: 'https://evil.example', 'content-type': 'application/json' },
+      body: toolsListBody,
+    })).status, 403);
+
+    const getRes = await fetch(mcpUrl, { method: 'GET', headers: authHeaders });
+    assert.equal(getRes.status, 405);
+    assert.equal(getRes.headers.get('allow'), 'POST');
+    const delRes = await fetch(mcpUrl, { method: 'DELETE', headers: authHeaders });
+    assert.equal(delRes.status, 405);
+    assert.equal(delRes.headers.get('allow'), 'POST');
+
+    assert.equal((await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'text/plain' },
+      body: toolsListBody,
+    })).status, 415);
+    assert.equal((await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { pad: 'X'.repeat(270_000) } }),
+    })).status, 413);
+
+    // Accept header tolerance: application/json only, */*, omitted all return 200; text/plain returns 406
+    for (const accept of ['application/json', '*/*', undefined]) {
+      const hdrs = { ...authHeaders, 'content-type': 'application/json', ...(accept ? { accept } : {}) };
+      const r = await fetch(mcpUrl, { method: 'POST', headers: hdrs, body: toolsListBody });
+      assert.equal(r.status, 200, `Expected 200 for Accept=${accept ?? '<omitted>'}`);
+      assert.equal(r.headers.get('cache-control'), 'no-store');
+      const parsed = await r.json();
+      assert.equal(parsed.result.tools.length, 9);
+    }
+    const badAccept = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json', accept: 'text/plain' },
+      body: toolsListBody,
+    });
+    assert.equal(badAccept.status, 406);
+
+    // 2. Real MCP SDK StreamableHTTPClientTransport client handshake + tools across all 4 vendors
+    const ioTitleB64 = Buffer.from('IO Research Hub — 🚀', 'utf8').toString('base64');
+    const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+      requestInit: {
+        headers: {
+          ...authHeaders,
+          'x-io-gateway-channel': 'production',
+          'x-io-gateway-chat-id': 'chat-http-1',
+          'x-io-gateway-session-title-b64': ioTitleB64,
+        },
+      },
+    });
+    const client = new Client({ name: 'http-mcp-test-client', version: '1.0.0' });
+    await client.connect(transport);
+    cleanups.push(async () => {
+      await client.close();
+    });
+
+    assert.equal(client.getInstructions(), JUNCTION_V2_INSTRUCTIONS);
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, 9);
+
+    // Antigravity IO caller via POST /mcp
+    const agyId = '11111111-1111-1111-1111-111111111111';
+    const agyMeta = {
+      'antigravity.google/conversation_id': agyId,
+      'antigravity.google/root_conversation_id': agyId,
+      'antigravity.google/artifacts_dir': `/home/alice/.gemini/antigravity-cli/brain/${agyId}`,
+    };
+    const agyReg = JSON.parse((await client.callTool({
+      name: 'register',
+      arguments: { handle: 'agy-http', displayName: 'Agy HTTP', description: 'Antigravity over Streamable HTTP.' },
+      _meta: agyMeta,
+    })).content[0].text);
+    assert.equal(agyReg.agent.platform, 'IO (Antigravity)');
+    assert.equal(agyReg.agent.routeKind, 'push-io-antigravity');
+    assert.equal(agyReg.agent.sessionTitle, 'IO Research Hub — 🚀');
+    assert.equal(agyReg.agent.meta.ioChatId, 'chat-http-1');
+
+    // Claude IO caller via POST /mcp (uses shared ClaudeBindingStore + X-IO-Gateway-Channel even if hook had ioGateway=0)
+    const claudeSid = '22222222-2222-2222-2222-222222222222';
+    bindings.recordHookEvent(
+      { hook_event_name: 'PreToolUse', tool_use_id: 'tu-http-claude-1', session_id: claudeSid, transcript_path: join(dir, `${claudeSid}.jsonl`) },
+      { CLAUDE_CODE_SESSION_ID: claudeSid, CLAUDE_CODE_MESSAGING_SOCKET: join(dir, `${process.pid}.sock`), CLAUDE_CODE_MESSAGING_TOKEN: 't1' }
+    );
+    const claudeRegRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'content-type': 'application/json',
+        'x-io-gateway-channel': 'production',
+        'x-io-gateway-chat-id': 'chat-http-claude',
+        'x-io-gateway-session-title': 'IO Claude HTTP',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: {
+          name: 'register',
+          arguments: { handle: 'claude-http', displayName: 'Claude HTTP', description: 'Claude over Streamable HTTP.' },
+          _meta: { 'claudecode/toolUseId': 'tu-http-claude-1' },
+        },
+      }),
+    });
+    assert.equal(claudeRegRes.status, 200);
+    const claudeReg = JSON.parse((await claudeRegRes.json()).result.content[0].text);
+    assert.equal(claudeReg.agent.platform, 'IO (Claude)');
+    assert.equal(claudeReg.agent.routeKind, 'push-io-claude');
+    assert.equal(claudeReg.agent.sessionTitle, 'IO Claude HTTP');
+    assert.equal(claudeReg.agent.meta.ioChatId, 'chat-http-claude');
+
+    // Shared Codex IO caller (channel header only, no chat-id) + OpenCode ephemeral scheduled run (no hijack)
+    const codexId = '33333333-3333-3333-3333-333333333333';
+    const codexRegRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json', 'x-io-gateway-channel': 'production' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: {
+          name: 'register',
+          arguments: { handle: 'codex-http', displayName: 'Codex HTTP', description: 'Codex over Streamable HTTP.' },
+          _meta: { 'x-codex-turn-metadata': JSON.stringify({ thread_id: codexId }) },
+        },
+      }),
+    });
+    const codexReg = JSON.parse((await codexRegRes.json()).result.content[0].text);
+    assert.equal(codexReg.agent.platform, 'IO (Codex)');
+    assert.equal(codexReg.agent.routeKind, 'push-io-codex');
+
+    const ocSchedRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'content-type': 'application/json',
+        'x-io-gateway-channel': 'production',
+        'x-io-gateway-chat-id': 'chat-http-1',
+        'x-io-gateway-ephemeral': '1',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'list_agents',
+          arguments: {},
+          _meta: { 'ai.opencode/sessionID': 'ses_oc_ephemeral_http' },
+        },
+      }),
+    });
+    assert.equal(ocSchedRes.status, 200);
+    // Must NOT hijack agy-http's handle despite sharing chat-http-1
+    assert.equal(store.getSessionByHandle('agy-http').sessionKey, `antigravity:${agyId}`);
+
+    // End-to-end send_message + read_messages(markAck: true) over Streamable HTTP
+    const sent = JSON.parse((await client.callTool({
+      name: 'send_message',
+      arguments: { recipients: ['codex-http'], text: 'Hello over Streamable HTTP!' },
+      _meta: agyMeta,
+    })).content[0].text);
+    assert.ok(sent.messageId);
+    const codexReadRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json', 'x-io-gateway-channel': 'production' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 13,
+        method: 'tools/call',
+        params: {
+          name: 'read_messages',
+          arguments: { markAck: true },
+          _meta: { 'openai/threadId': codexId },
+        },
+      }),
+    });
+    const codexInbox = JSON.parse((await codexReadRes.json()).result.content[0].text);
+    assert.equal(codexInbox.messages.length, 1);
+    assert.equal(codexInbox.messages[0].text, 'Hello over Streamable HTTP!');
+    assert.equal(codexInbox.messages[0].state, 'acknowledged');
+
+    // Missing caller _meta fails closed with isError: true
     const unverified = await client.callTool({ name: 'list_agents', arguments: {} });
     assert.equal(unverified.isError, true);
   });

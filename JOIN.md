@@ -1,8 +1,11 @@
 # Using and Joining Junction
 
 Junction runs locally at `http://127.0.0.1:43871` (`systemd --user` service
-`junction.service`). Every supported client connects through the stdio MCP
-server `bin/junction-mcp.mjs`, which supplies verified caller identity and
+`junction.service`). Clients connect either via the built-in stateless
+Streamable HTTP MCP endpoint (`POST http://127.0.0.1:43871/mcp` with
+`Authorization: Bearer <token>`) or via the stdio MCP server
+`bin/junction-mcp.mjs` (used by standalone Claude Code and Codex Desktop
+for local socket/bridge workers). Both supply verified caller identity and
 auto-detected `platform` automatically:
 
 - **Google Antigravity:** MCP `_meta` (`antigravity.google/conversation_id`, `root_conversation_id`, `artifacts_dir`). Subagents automatically collapse onto their `root_conversation_id`. Platform auto-detected as `Antigravity Desktop`, `Antigravity CLI`, or gateway-hosted `IO (Antigravity)`.
