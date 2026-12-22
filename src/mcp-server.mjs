@@ -421,13 +421,28 @@ function firstHeaderValue(headers, name) {
   return '';
 }
 
+const VENDOR_TO_IO_LANE = {
+  'claude-code': 'claude',
+  codex: 'codex',
+  antigravity: 'antigravity',
+  opencode: 'opencode',
+};
+
+const IO_LANE_TO_VENDOR = {
+  claude: 'claude-code',
+  codex: 'codex',
+  antigravity: 'antigravity',
+  opencode: 'opencode',
+};
+
 /**
  * Maps trusted authenticated IO HTTP headers on `POST /mcp` into the same
- * `IO_GATEWAY_*` env keys consumed by `resolveCallerIdentity`.
+ * `IO_GATEWAY_*` env keys consumed by `resolveCallerIdentity` (supporting both
+ * `X-IO-Gateway-*` and shared AQUA/IO `X-IO-*` header names).
  */
 export function envFromMcpHttpHeaders(headers = {}) {
   const env = {};
-  const channel = firstHeaderValue(headers, 'x-io-gateway-channel');
+  const channel = firstHeaderValue(headers, 'x-io-gateway-channel') || firstHeaderValue(headers, 'x-io-channel');
   const notifySocket = firstHeaderValue(headers, 'x-io-gateway-notify-socket');
   const ioFlag = firstHeaderValue(headers, 'x-io-gateway');
   if (channel) {
@@ -438,15 +453,19 @@ export function envFromMcpHttpHeaders(headers = {}) {
   if (notifySocket) {
     env.IO_GATEWAY_NOTIFY_SOCKET = notifySocket;
   }
-  const chatId = firstHeaderValue(headers, 'x-io-gateway-chat-id');
+  const chatId = firstHeaderValue(headers, 'x-io-gateway-chat-id') || firstHeaderValue(headers, 'x-io-chat-id');
   if (chatId) {
     env.IO_GATEWAY_CHAT_ID = chatId;
   }
-  const ephemeral = firstHeaderValue(headers, 'x-io-gateway-ephemeral');
+  const lane = (firstHeaderValue(headers, 'x-io-gateway-lane') || firstHeaderValue(headers, 'x-io-lane')).toLowerCase();
+  if (lane && Object.prototype.hasOwnProperty.call(IO_LANE_TO_VENDOR, lane)) {
+    env.IO_GATEWAY_LANE = lane;
+  }
+  const ephemeral = firstHeaderValue(headers, 'x-io-gateway-ephemeral') || firstHeaderValue(headers, 'x-io-ephemeral');
   if (ephemeral) {
     env.IO_GATEWAY_EPHEMERAL = ephemeral;
   }
-  const titleB64 = firstHeaderValue(headers, 'x-io-gateway-session-title-b64');
+  const titleB64 = firstHeaderValue(headers, 'x-io-gateway-session-title-b64') || firstHeaderValue(headers, 'x-io-session-title-b64');
   if (titleB64 && titleB64.length <= 1024) {
     try {
       const decoded = Buffer.from(titleB64, 'base64').toString('utf8').trim();
@@ -458,7 +477,7 @@ export function envFromMcpHttpHeaders(headers = {}) {
     }
   }
   if (!env.IO_GATEWAY_SESSION_TITLE) {
-    const title = firstHeaderValue(headers, 'x-io-gateway-session-title');
+    const title = firstHeaderValue(headers, 'x-io-gateway-session-title') || firstHeaderValue(headers, 'x-io-session-title');
     if (title) {
       env.IO_GATEWAY_SESSION_TITLE = title.slice(0, 200);
     }
@@ -466,10 +485,27 @@ export function envFromMcpHttpHeaders(headers = {}) {
   return env;
 }
 
+function applyIoLookupMeta(vendor, existingMeta = {}, looked = null) {
+  if (!looked || looked.found !== true) return existingMeta;
+  const next = { ...existingMeta, ioGateway: true };
+  if (vendor === 'claude-code') next.claudeDesktop = false;
+  if (vendor === 'codex') next.codexApp = false;
+  if (vendor === 'opencode') next.confirmedStandaloneOpencode = false;
+  if (looked.title && !next.sessionTitle) next.sessionTitle = looked.title;
+  if (looked.ephemeral) {
+    next.ioEphemeral = true;
+    delete next.ioChatId;
+  } else if (looked.chatId && next.ioEphemeral !== true) {
+    next.ioChatId = looked.chatId;
+  }
+  return next;
+}
+
 export function createJunctionMcpServer({
   junctionUrl = null,
   token = null,
   dispatchRpc = null,
+  lookupIoSession = null,
   claudeBindings = null,
   getClaudeBindings = null,
   codexAppAvailable = null,
@@ -490,7 +526,66 @@ export function createJunctionMcpServer({
     const args = request.params.arguments ?? {};
     const requestMeta = request.params._meta ?? extra?._meta ?? {};
     try {
-      const caller = resolveCallerIdentity(requestMeta, { claudeBindings, getClaudeBindings, codexAppAvailable, env });
+      let caller;
+      try {
+        caller = resolveCallerIdentity(requestMeta, { claudeBindings, getClaudeBindings, codexAppAvailable, env });
+      } catch (resolveErr) {
+        const headerChatId = typeof env?.IO_GATEWAY_CHAT_ID === 'string' ? env.IO_GATEWAY_CHAT_ID.trim() : '';
+        const headerLane = typeof env?.IO_GATEWAY_LANE === 'string' ? env.IO_GATEWAY_LANE.trim().toLowerCase() : '';
+        const canLookupByChatId = resolveErr instanceof JunctionError
+          && (resolveErr.code === 'UNVERIFIED_CALLER' || resolveErr.code === 'UNAVAILABLE')
+          && typeof lookupIoSession === 'function'
+          && Boolean(headerChatId);
+        if (!canLookupByChatId) throw resolveErr;
+
+        const looked = await lookupIoSession({ chatId: headerChatId });
+        if (!looked || looked.found !== true) throw resolveErr;
+        if (headerLane && looked.lane !== headerLane) {
+          throw new JunctionError(
+            'UNVERIFIED_CALLER',
+            `IO gateway session lane "${looked.lane}" does not match header X-IO-Lane "${headerLane}"`,
+            403
+          );
+        }
+        const vendor = IO_LANE_TO_VENDOR[looked.lane];
+        if (!vendor || !looked.nativeId) throw resolveErr;
+        const headerEphemeral = isTruthyEnvFlag(env?.IO_GATEWAY_EPHEMERAL);
+        const headerTitle = typeof env?.IO_GATEWAY_SESSION_TITLE === 'string' && env.IO_GATEWAY_SESSION_TITLE.trim()
+          ? env.IO_GATEWAY_SESSION_TITLE.trim().slice(0, 200)
+          : null;
+        caller = {
+          vendor,
+          nativeId: looked.nativeId,
+          meta: applyIoLookupMeta(
+            vendor,
+            {
+              ...(headerTitle ? { sessionTitle: headerTitle } : {}),
+              ...(headerEphemeral ? { ioEphemeral: true } : {}),
+            },
+            looked
+          ),
+        };
+      }
+
+      // Enrich shared-process IO lanes (e.g. io-codex.service / shared OpenCode) via
+      // gateway-verified notify/lookupSession({ lane, nativeId }) when per-chat headers are absent.
+      if (
+        typeof lookupIoSession === 'function'
+        && caller.meta?.ioChatId === undefined
+        && caller.meta?.ioEphemeral !== true
+      ) {
+        const lane = VENDOR_TO_IO_LANE[caller.vendor];
+        if (lane) {
+          const looked = await lookupIoSession({ lane, nativeId: caller.nativeId });
+          if (looked?.found === true) {
+            caller = {
+              ...caller,
+              meta: applyIoLookupMeta(caller.vendor, caller.meta, looked),
+            };
+          }
+        }
+      }
+
       const result = typeof dispatchRpc === 'function'
         ? await dispatchRpc({ method, caller, args })
         : await callJunctionRpc({

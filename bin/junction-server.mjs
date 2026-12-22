@@ -29,7 +29,12 @@ const getClaudeBindings = () => {
 };
 
 const store = new JunctionStore(cfg.dbPath);
-const server = createJunctionHttpServer(store, { token: cfg.token, getClaudeBindings, log });
+const server = createJunctionHttpServer(store, {
+  token: cfg.token,
+  getClaudeBindings,
+  ioGateways: cfg.ioGateways,
+  log,
+});
 const dispatcher = new PushDispatcher(store, {
   ioGateways: cfg.ioGateways,
   opencodeServiceFile: cfg.opencodeServiceFile,

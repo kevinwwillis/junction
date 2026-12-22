@@ -1,9 +1,11 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -595,6 +597,163 @@ describe('MCP server identity resolution and live MCP transport', () => {
     // Missing caller _meta fails closed with isError: true
     const unverified = await client.callTool({ name: 'list_agents', arguments: {} });
     assert.equal(unverified.isError, true);
+  });
+
+  it('enriches shared lanes and resolves hook-less IO Claude workers via notify/lookupSession over notify.sock', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'junction-v2-mcp-lookup-'));
+    const store = new JunctionStore(join(dir, 'junction.db'));
+    const bindings = new ClaudeBindingStore(join(dir, 'claude.db'));
+    const token = 'mcp-lookup-secret-token-0123456789';
+
+    // Mock io-gateway notify.sock implementing notify/lookupSession
+    const sockPath = join(dir, 'notify.sock');
+    const sharedCodexId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+    const schedCodexId = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+    const hooklessClaudeId = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
+    const lookupCalls = [];
+    const gwServer = createServer();
+    const gwWss = new WebSocketServer({ server: gwServer });
+    gwWss.on('connection', (ws) => {
+      ws.on('message', (buf) => {
+        const msg = JSON.parse(buf.toString('utf8'));
+        if (msg.method !== 'notify/lookupSession') return;
+        lookupCalls.push(msg.params);
+        if (msg.params.lane === 'codex' && msg.params.nativeId === sharedCodexId) {
+          ws.send(JSON.stringify({
+            id: msg.id,
+            result: {
+              found: true,
+              chatId: 'io-chat-codex-1',
+              channel: 'production',
+              lane: 'codex',
+              nativeId: sharedCodexId,
+              title: 'Shared Codex Manager',
+              cwd: '/home/kevin/work/junction',
+              ephemeral: false,
+            },
+          }));
+          return;
+        }
+        if (msg.params.lane === 'codex' && msg.params.nativeId === schedCodexId) {
+          ws.send(JSON.stringify({
+            id: msg.id,
+            result: {
+              found: true,
+              chatId: 'io-chat-codex-1',
+              channel: 'production',
+              lane: 'codex',
+              nativeId: schedCodexId,
+              title: 'Scheduled Run',
+              cwd: '/home/kevin/work/junction',
+              ephemeral: true,
+            },
+          }));
+          return;
+        }
+        if (msg.params.chatId === 'io-chat-hookless-claude') {
+          ws.send(JSON.stringify({
+            id: msg.id,
+            result: {
+              found: true,
+              chatId: 'io-chat-hookless-claude',
+              channel: 'production',
+              lane: 'claude',
+              nativeId: hooklessClaudeId,
+              title: 'Managed-Home IO Claude',
+              cwd: '/home/kevin/work/io',
+              ephemeral: false,
+            },
+          }));
+          return;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { found: false } }));
+      });
+    });
+    await new Promise((resolve) => gwServer.listen(sockPath, resolve));
+
+    const httpServer = createJunctionHttpServer(store, {
+      token,
+      claudeBindings: bindings,
+      ioGateways: [{ socketPath: sockPath }],
+    });
+    await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const mcpUrl = `http://127.0.0.1:${httpServer.address().port}/mcp`;
+
+    cleanups.push(async () => {
+      httpServer.closeIdleConnections?.();
+      await new Promise((resolve) => httpServer.close(resolve));
+      gwWss.close();
+      await new Promise((resolve) => gwServer.close(resolve));
+      bindings.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const callMcp = async (params, extraHeaders = {}) => {
+      const r = await fetch(mcpUrl, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          ...extraHeaders,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params }),
+      });
+      assert.equal(r.status, 200);
+      return (await r.json()).result;
+    };
+
+    // 1. Shared Codex with ZERO IO headers gets enriched via notify/lookupSession({ lane: 'codex', nativeId })
+    const codexRes = await callMcp({
+      name: 'register',
+      arguments: { handle: 'shared-codex-mgr', description: 'Shared IO Codex manager.' },
+      _meta: { 'openai/threadId': sharedCodexId },
+    });
+    assert.equal(codexRes.isError, undefined);
+    const codexAgent = JSON.parse(codexRes.content[0].text).agent;
+    assert.equal(codexAgent.platform, 'IO (Codex)');
+    assert.equal(codexAgent.routeKind, 'push-io-codex');
+    assert.equal(codexAgent.sessionTitle, 'Shared Codex Manager');
+    assert.equal(codexAgent.meta.ioChatId, 'io-chat-codex-1');
+
+    // 2. Ephemeral scheduled Codex run sharing io-chat-codex-1 gets ephemeral=true from notify/lookupSession and does NOT hijack handle
+    const schedRes = await callMcp({
+      name: 'list_agents',
+      arguments: {},
+      _meta: { 'openai/threadId': schedCodexId },
+    });
+    assert.equal(schedRes.isError, undefined);
+    assert.equal(store.getSessionByHandle('shared-codex-mgr').sessionKey, `codex:${sharedCodexId}`);
+
+    // 3. Hook-less IO Claude worker (empty claude-bindings.db) resolves via X-IO-Chat-Id + X-IO-Lane: claude -> notify/lookupSession({ chatId })
+    const claudeRes = await callMcp(
+      {
+        name: 'register',
+        arguments: { handle: 'hookless-claude-mgr', description: 'Managed-home IO Claude.' },
+        _meta: { 'claudecode/toolUseId': 'tu-no-hook-recorded' },
+      },
+      { 'x-io-chat-id': 'io-chat-hookless-claude', 'x-io-lane': 'claude' }
+    );
+    assert.equal(claudeRes.isError, undefined);
+    const claudeAgent = JSON.parse(claudeRes.content[0].text).agent;
+    assert.equal(claudeAgent.sessionKey, `claude-code:${hooklessClaudeId}`);
+    assert.equal(claudeAgent.platform, 'IO (Claude)');
+    assert.equal(claudeAgent.routeKind, 'push-io-claude');
+    assert.equal(claudeAgent.sessionTitle, 'Managed-Home IO Claude');
+    assert.equal(claudeAgent.meta.ioChatId, 'io-chat-hookless-claude');
+
+    // 4. Security fail-closed: unknown X-IO-Chat-Id or mismatched X-IO-Lane are rejected
+    const spoofed = await callMcp(
+      { name: 'list_agents', arguments: {} },
+      { 'x-io-chat-id': 'nonexistent-chat', 'x-io-lane': 'claude' }
+    );
+    assert.equal(spoofed.isError, true);
+    const laneMismatch = await callMcp(
+      { name: 'list_agents', arguments: {} },
+      { 'x-io-chat-id': 'io-chat-hookless-claude', 'x-io-lane': 'codex' }
+    );
+    assert.equal(laneMismatch.isError, true);
+    assert.ok(lookupCalls.some((c) => c.chatId === 'io-chat-hookless-claude'));
   });
 
   it('keeps executable bits and node shebang on every bin and scripts entrypoint', () => {

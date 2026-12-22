@@ -3,6 +3,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { JunctionError, requirePlainObject, requireString, requireThat } from './errors.mjs';
 import { createJunctionMcpServer, envFromMcpHttpHeaders } from './mcp-server.mjs';
+import { lookupIoGatewaySession } from './io-gateway-client.mjs';
 
 export const MAX_BODY_BYTES = 256 * 1024; // 256 KiB transport cap (accommodates 64 KiB UTF-8 body + JSON framing)
 
@@ -88,9 +89,35 @@ export function createJunctionHttpServer(store, {
   token,
   claudeBindings = null,
   getClaudeBindings = null,
+  ioGateways = [],
+  ioSessionLookup = lookupIoGatewaySession,
   log = () => {},
 } = {}) {
   requireThat(typeof token === 'string' && token.length >= 16, 'Server token must be at least 16 characters');
+
+  const lookupIoSession = Array.isArray(ioGateways) && ioGateways.length > 0 && typeof ioSessionLookup === 'function'
+    ? async ({ lane = null, nativeId = null, chatId = null } = {}) => {
+        for (const gw of ioGateways) {
+          if (!gw || (!gw.url && !gw.socketPath)) continue;
+          try {
+            const res = await ioSessionLookup({
+              gatewayUrl: gw.url ?? null,
+              socketPath: gw.socketPath ?? null,
+              tokenFile: gw.tokenFile ?? null,
+              lane,
+              nativeId,
+              chatId,
+            });
+            if (res?.status === 'found') {
+              return { found: true, ...res };
+            }
+          } catch {
+            // Non-fatal: try next configured gateway or fall back to headers/fail closed
+          }
+        }
+        return { found: false };
+      }
+    : null;
 
   return createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, async (req, res) => {
     const started = performance.now();
@@ -119,6 +146,7 @@ export function createJunctionHttpServer(store, {
         const mcpServer = createJunctionMcpServer({
           claudeBindings,
           getClaudeBindings,
+          lookupIoSession,
           codexAppAvailable: false,
           env: mcpEnv,
           dispatchRpc: ({ method, caller, args }) => {

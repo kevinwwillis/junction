@@ -441,3 +441,201 @@ export async function sendIoGatewayNotify({
     });
   });
 }
+
+const VALID_IO_LANES = new Set(['claude', 'codex', 'antigravity', 'opencode']);
+
+/**
+ * Query IO Agent Gateway's read-only `notify/lookupSession` RPC over `notify.sock`
+ * (or loopback WS) by `{ lane, nativeId }` or `{ chatId }`.
+ *
+ * Returns:
+ *   { status: 'found', chatId, channel, lane, nativeId, title, cwd, ephemeral, gatewayUrl }
+ *   { status: 'not_found', gatewayUrl }
+ *   { status: 'unsupported', reason, gatewayUrl }
+ *   { status: 'error', reason, gatewayUrl, authError? }
+ */
+export async function lookupIoGatewaySession({
+  gatewayUrl = null,
+  socketPath = null,
+  tokenFile = null,
+  lane = null,
+  nativeId = null,
+  chatId = null,
+  timeoutMs = 2_000,
+}) {
+  const fallbackUrl = gatewayUrl || socketPath || '';
+  const hasChatId = typeof chatId === 'string' && chatId.trim().length > 0;
+  const hasLanePair = typeof lane === 'string' && VALID_IO_LANES.has(lane) && typeof nativeId === 'string' && nativeId.trim().length > 0;
+  if (!hasChatId && !hasLanePair) {
+    return {
+      status: 'error',
+      reason: 'lookupIoGatewaySession requires chatId or (lane, nativeId)',
+      gatewayUrl: fallbackUrl,
+      authError: false,
+    };
+  }
+
+  let target;
+  try {
+    target = resolveIoGatewayTarget({ gatewayUrl, socketPath });
+  } catch (err) {
+    return {
+      status: 'error',
+      reason: err instanceof Error ? err.message : String(err),
+      gatewayUrl: fallbackUrl,
+      authError: false,
+    };
+  }
+
+  let token = null;
+  if (tokenFile !== null && tokenFile !== undefined) {
+    try {
+      token = readTokenFileStrict(tokenFile);
+    } catch (err) {
+      return {
+        status: 'error',
+        reason: err instanceof Error ? err.message : String(err),
+        gatewayUrl: target.url,
+        authError: true,
+      };
+    }
+  }
+
+  const headers = token ? { 'x-io-gateway-token': token } : undefined;
+  const params = hasChatId
+    ? { chatId: chatId.trim().slice(0, 128) }
+    : { lane, nativeId: nativeId.trim().slice(0, 200) };
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let ws = null;
+    let timer = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { ws?.close(); } catch { /* ignore */ }
+      resolve(value);
+    };
+
+    try {
+      ws = new WebSocket(target.url, {
+        ...(headers ? { headers } : {}),
+        handshakeTimeout: timeoutMs,
+      });
+    } catch (err) {
+      finish({
+        status: 'error',
+        reason: `IO gateway connect error: ${err instanceof Error ? err.message : String(err)}`,
+        gatewayUrl: target.url,
+        authError: false,
+      });
+      return;
+    }
+
+    timer = setTimeout(() => {
+      finish({ status: 'error', reason: 'IO gateway lookup timeout', gatewayUrl: target.url, authError: false });
+    }, timeoutMs);
+
+    ws.on('open', () => {
+      try {
+        ws.send(JSON.stringify({
+          id: 1,
+          method: 'notify/lookupSession',
+          params,
+        }));
+      } catch (err) {
+        finish({
+          status: 'error',
+          reason: `IO gateway lookup send failed: ${err.message}`,
+          gatewayUrl: target.url,
+          authError: false,
+        });
+      }
+    });
+
+    ws.on('message', (data) => {
+      let msg;
+      try {
+        msg = JSON.parse(data.toString('utf8'));
+      } catch {
+        return;
+      }
+      if (msg?.id !== 1 && !(msg?.id === null && msg?.error)) return;
+      if (msg.error) {
+        if (msg.error.code === 401) {
+          finish({
+            status: 'error',
+            reason: `IO gateway error ${msg.error.code}${msg.error.message ? `: ${msg.error.message}` : ''}`,
+            gatewayUrl: target.url,
+            authError: true,
+          });
+          return;
+        }
+        finish({
+          status: 'unsupported',
+          reason: `IO gateway does not support notify/lookupSession (${msg.error.code ?? 'error'})`,
+          gatewayUrl: target.url,
+        });
+        return;
+      }
+      if (msg.result?.found === true) {
+        const resLane = typeof msg.result.lane === 'string' ? msg.result.lane.trim().toLowerCase() : '';
+        const resNativeId = typeof msg.result.nativeId === 'string' ? msg.result.nativeId.trim() : '';
+        if (!VALID_IO_LANES.has(resLane) || !resNativeId) {
+          finish({
+            status: 'error',
+            reason: 'IO gateway notify/lookupSession reply missing valid lane/nativeId',
+            gatewayUrl: target.url,
+            authError: false,
+          });
+          return;
+        }
+        finish({
+          status: 'found',
+          chatId: typeof msg.result.chatId === 'string' && msg.result.chatId.trim() ? msg.result.chatId.trim().slice(0, 128) : null,
+          channel: typeof msg.result.channel === 'string' && msg.result.channel.trim() ? msg.result.channel.trim().slice(0, 64) : null,
+          lane: resLane,
+          nativeId: resNativeId.slice(0, 200),
+          title: typeof msg.result.title === 'string' && msg.result.title.trim() ? msg.result.title.trim().slice(0, 200) : null,
+          cwd: typeof msg.result.cwd === 'string' ? msg.result.cwd : null,
+          ephemeral: Boolean(msg.result.ephemeral),
+          gatewayUrl: target.url,
+        });
+        return;
+      }
+      finish({ status: 'not_found', gatewayUrl: target.url });
+    });
+
+    ws.on('unexpected-response', (_req, res) => {
+      const code = res.statusCode ?? 0;
+      finish({
+        status: 'error',
+        reason: `IO gateway handshake HTTP ${code}`,
+        gatewayUrl: target.url,
+        authError: code === 401 || code === 403,
+      });
+    });
+
+    ws.on('error', (err) => {
+      const errCode = err?.code;
+      finish({
+        status: 'error',
+        reason: `IO gateway error (${errCode || err?.message || 'connection error'})`,
+        gatewayUrl: target.url,
+        authError: target.transport === 'unix' && (errCode === 'EACCES' || errCode === 'EPERM'),
+      });
+    });
+
+    ws.on('close', () => {
+      if (!settled) {
+        finish({
+          status: 'error',
+          reason: 'IO gateway closed before replying',
+          gatewayUrl: target.url,
+          authError: false,
+        });
+      }
+    });
+  });
+}
