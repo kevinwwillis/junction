@@ -534,6 +534,7 @@ export async function lookupIoGatewaySession({
     }
 
     timer = setTimeout(() => {
+      try { ws?.terminate?.(); } catch { /* ignore */ }
       finish({ status: 'error', reason: 'IO gateway lookup timeout', gatewayUrl: target.url, authError: false });
     }, timeoutMs);
 

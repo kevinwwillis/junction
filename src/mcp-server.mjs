@@ -194,14 +194,14 @@ function isTruthyEnvFlag(value) {
   return norm === '1' || norm === 'true' || norm === 'yes';
 }
 
-function extractIoGatewayContext(env = process.env) {
-  if (!isIoGatewayEnv(env)) {
-    return { ioGateway: false, ioTitle: null, ioChatId: null, ioEphemeral: false };
+function extractIoGatewayContext(env = process.env, { forceIoGateway = false } = {}) {
+  const ioEphemeral = isTruthyEnvFlag(env?.IO_GATEWAY_EPHEMERAL);
+  if (!forceIoGateway && !isIoGatewayEnv(env)) {
+    return { ioGateway: false, ioTitle: null, ioChatId: null, ioEphemeral };
   }
   const ioTitle = typeof env?.IO_GATEWAY_SESSION_TITLE === 'string' && env.IO_GATEWAY_SESSION_TITLE.trim()
     ? env.IO_GATEWAY_SESSION_TITLE.trim().slice(0, 200)
     : null;
-  const ioEphemeral = isTruthyEnvFlag(env?.IO_GATEWAY_EPHEMERAL);
   const ioChatId = !ioEphemeral && typeof env?.IO_GATEWAY_CHAT_ID === 'string' && env.IO_GATEWAY_CHAT_ID.trim()
     ? env.IO_GATEWAY_CHAT_ID.trim().slice(0, 128)
     : null;
@@ -325,8 +325,8 @@ export function resolveCallerIdentity(
         403
       );
     }
-    const ioCtx = extractIoGatewayContext(env);
-    const ioGateway = Boolean(resolved.ioGateway || ioCtx.ioGateway);
+    const ioGateway = Boolean(resolved.ioGateway || isIoGatewayEnv(env));
+    const ioCtx = extractIoGatewayContext(env, { forceIoGateway: ioGateway });
     return {
       vendor: 'claude-code',
       nativeId: resolved.sessionId,
@@ -335,7 +335,7 @@ export function resolveCallerIdentity(
         claudeDesktop: ioGateway ? false : resolved.claudeDesktop,
         ...(ioGateway && ioCtx.ioTitle ? { sessionTitle: ioCtx.ioTitle } : {}),
         ...(ioGateway && ioCtx.ioChatId ? { ioChatId: ioCtx.ioChatId } : {}),
-        ...(ioGateway && ioCtx.ioEphemeral ? { ioEphemeral: true } : {}),
+        ...(ioCtx.ioEphemeral ? { ioEphemeral: true } : {}),
       },
     };
   }
@@ -435,6 +435,24 @@ const IO_LANE_TO_VENDOR = {
   opencode: 'opencode',
 };
 
+const BASE64_STRICT_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function decodeStrictBase64Utf8(raw) {
+  if (typeof raw !== 'string' || !raw || raw.length > 1024) return '';
+  const normalized = raw.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.length % 4 === 0
+    ? normalized
+    : normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  if (!BASE64_STRICT_RE.test(padded)) return '';
+  try {
+    const decoded = Buffer.from(padded, 'base64').toString('utf8').trim();
+    if (!decoded || decoded.includes('\0')) return '';
+    return decoded.slice(0, 200);
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Maps trusted authenticated IO HTTP headers on `POST /mcp` into the same
  * `IO_GATEWAY_*` env keys consumed by `resolveCallerIdentity` (supporting both
@@ -458,29 +476,34 @@ export function envFromMcpHttpHeaders(headers = {}) {
     env.IO_GATEWAY_CHAT_ID = chatId;
   }
   const lane = (firstHeaderValue(headers, 'x-io-gateway-lane') || firstHeaderValue(headers, 'x-io-lane')).toLowerCase();
-  if (lane && Object.prototype.hasOwnProperty.call(IO_LANE_TO_VENDOR, lane)) {
-    env.IO_GATEWAY_LANE = lane;
+  if (lane) {
+    // Preserve any non-empty lane string (even unknown/invalid) so lane-mismatch guards fail closed.
+    env.IO_GATEWAY_LANE = lane.slice(0, 64);
   }
   const ephemeral = firstHeaderValue(headers, 'x-io-gateway-ephemeral') || firstHeaderValue(headers, 'x-io-ephemeral');
   if (ephemeral) {
     env.IO_GATEWAY_EPHEMERAL = ephemeral;
   }
   const titleB64 = firstHeaderValue(headers, 'x-io-gateway-session-title-b64') || firstHeaderValue(headers, 'x-io-session-title-b64');
-  if (titleB64 && titleB64.length <= 1024) {
-    try {
-      const decoded = Buffer.from(titleB64, 'base64').toString('utf8').trim();
-      if (decoded && !decoded.includes('\0')) {
-        env.IO_GATEWAY_SESSION_TITLE = decoded.slice(0, 200);
-      }
-    } catch {
-      // ignore malformed base64 title header
-    }
+  const decodedTitle = decodeStrictBase64Utf8(titleB64);
+  if (decodedTitle) {
+    env.IO_GATEWAY_SESSION_TITLE = decodedTitle;
   }
   if (!env.IO_GATEWAY_SESSION_TITLE) {
     const title = firstHeaderValue(headers, 'x-io-gateway-session-title') || firstHeaderValue(headers, 'x-io-session-title');
     if (title) {
       env.IO_GATEWAY_SESSION_TITLE = title.slice(0, 200);
     }
+  }
+  // Any authenticated IO transport header on POST /mcp implies IO-hosted context
+  // so X-IO-Chat-Id / X-IO-Lane / X-IO-Ephemeral / X-IO-Session-Title are never silently dropped
+  // when X-IO-Channel is omitted (hook-less callers without _meta still fail closed via lookupIoSession).
+  if (
+    !env.IO_GATEWAY_CHANNEL
+    && !env.IO_GATEWAY_NOTIFY_SOCKET
+    && (env.IO_GATEWAY_CHAT_ID || env.IO_GATEWAY_LANE || env.IO_GATEWAY_EPHEMERAL || env.IO_GATEWAY_SESSION_TITLE)
+  ) {
+    env.IO_GATEWAY_CHANNEL = '1';
   }
   return env;
 }

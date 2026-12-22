@@ -436,8 +436,8 @@ describe('MCP server identity resolution and live MCP transport', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { pad: 'X'.repeat(270_000) } }),
     })).status, 413);
 
-    // Accept header tolerance: application/json only, */*, omitted all return 200; text/plain returns 406
-    for (const accept of ['application/json', '*/*', undefined]) {
+    // Accept header tolerance: application/json (case-insensitive), */*, omitted all return 200; text/plain returns 406
+    for (const accept of ['application/json', 'APPLICATION/JSON', '*/*', undefined]) {
       const hdrs = { ...authHeaders, 'content-type': 'application/json', ...(accept ? { accept } : {}) };
       const r = await fetch(mcpUrl, { method: 'POST', headers: hdrs, body: toolsListBody });
       assert.equal(r.status, 200, `Expected 200 for Accept=${accept ?? '<omitted>'}`);
@@ -742,7 +742,7 @@ describe('MCP server identity resolution and live MCP transport', () => {
     assert.equal(claudeAgent.sessionTitle, 'Managed-Home IO Claude');
     assert.equal(claudeAgent.meta.ioChatId, 'io-chat-hookless-claude');
 
-    // 4. Security fail-closed: unknown X-IO-Chat-Id or mismatched X-IO-Lane are rejected
+    // 4. Security fail-closed: unknown X-IO-Chat-Id, mismatched X-IO-Lane, or unknown/bogus X-IO-Lane are rejected
     const spoofed = await callMcp(
       { name: 'list_agents', arguments: {} },
       { 'x-io-chat-id': 'nonexistent-chat', 'x-io-lane': 'claude' }
@@ -753,7 +753,48 @@ describe('MCP server identity resolution and live MCP transport', () => {
       { 'x-io-chat-id': 'io-chat-hookless-claude', 'x-io-lane': 'codex' }
     );
     assert.equal(laneMismatch.isError, true);
+    const bogusLane = await callMcp(
+      { name: 'list_agents', arguments: {} },
+      { 'x-io-chat-id': 'io-chat-hookless-claude', 'x-io-lane': 'bogus-lane' }
+    );
+    assert.equal(bogusLane.isError, true);
     assert.ok(lookupCalls.some((c) => c.chatId === 'io-chat-hookless-claude'));
+
+    // 5. X-IO-Ephemeral without X-IO-Channel must NEVER be dropped or allow handle hijack even if gateway lookup returns ephemeral:false
+    const ephemAgyId = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
+    const ephemNoChannel = await callMcp(
+      {
+        name: 'list_agents',
+        arguments: {},
+        _meta: {
+          'antigravity.google/conversation_id': ephemAgyId,
+          'antigravity.google/root_conversation_id': ephemAgyId,
+          'antigravity.google/artifacts_dir': `/home/alice/.gemini/antigravity-cli/brain/${ephemAgyId}`,
+        },
+      },
+      { 'x-io-chat-id': 'io-chat-codex-1', 'x-io-ephemeral': '1' }
+    );
+    assert.equal(ephemNoChannel.isError, undefined);
+    assert.equal(store.getSessionByHandle('shared-codex-mgr').sessionKey, `codex:${sharedCodexId}`);
+
+    // 6. X-IO-Chat-Id + X-IO-Session-Title without X-IO-Channel (and malformed B64 fallback) still populate IO metadata
+    const ocNoChannel = await callMcp(
+      {
+        name: 'register',
+        arguments: { handle: 'oc-no-channel', description: 'OpenCode without X-IO-Channel header.' },
+        _meta: { 'ai.opencode/sessionID': 'ses_oc_no_channel' },
+      },
+      {
+        'x-io-chat-id': 'io-chat-oc-no-chan',
+        'x-io-session-title-b64': 'not!valid!base64!!!',
+        'x-io-session-title': 'Plain Fallback Title',
+      }
+    );
+    assert.equal(ocNoChannel.isError, undefined);
+    const ocAgent = JSON.parse(ocNoChannel.content[0].text).agent;
+    assert.equal(ocAgent.platform, 'IO (OpenCode)');
+    assert.equal(ocAgent.sessionTitle, 'Plain Fallback Title');
+    assert.equal(ocAgent.meta.ioChatId, 'io-chat-oc-no-chan');
   });
 
   it('keeps executable bits and node shebang on every bin and scripts entrypoint', () => {

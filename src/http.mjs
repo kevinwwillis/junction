@@ -70,7 +70,8 @@ function dispatchJunctionRpc(store, method, caller, args) {
 
 function normalizeMcpAcceptHeader(req) {
   const raw = typeof req.headers.accept === 'string' ? req.headers.accept.trim() : '';
-  if (!raw || raw.includes('*/*') || raw.includes('application/json')) {
+  const lower = raw.toLowerCase();
+  if (!lower || lower.includes('*/*') || lower.includes('application/json')) {
     req.headers.accept = 'application/json, text/event-stream';
   }
 }
@@ -167,8 +168,8 @@ export function createJunctionHttpServer(store, {
           enableJsonResponse: true,
         });
         res.setHeader('cache-control', 'no-store');
-        await mcpServer.connect(transport);
         try {
+          await mcpServer.connect(transport);
           await transport.handleRequest(req, res, parsedBody);
         } finally {
           await transport.close().catch(() => {});
