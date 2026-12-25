@@ -52,7 +52,7 @@ const STATUS_SORT_RANK = {
   deregistered: 3,
 };
 
-const ALLOWED_LIVENESS_META_KEYS = new Set(['confirmedStandaloneOpencode', 'ioGateway', 'codexApp']);
+const ALLOWED_LIVENESS_META_KEYS = new Set(['confirmedStandaloneOpencode', 'ioGateway', 'codexApp', 'ioChatId']);
 const ROUTE_META_KEYS = ['recordsDir', 'appDataDir', 'ioGateway', 'codexApp', 'claudeDesktop', 'confirmedStandaloneOpencode', 'ioChatId'];
 
 function sanitizeSessionTitle(raw) {
@@ -119,6 +119,9 @@ export function sessionKeyOf(vendor, nativeId) {
 export function initialRouteKind(vendor, meta = {}) {
   if (vendor === 'antigravity') {
     if (meta.ioGateway === true) return 'push-io-antigravity';
+    if (meta.ioGateway !== false && typeof meta.appDataDir === 'string' && meta.appDataDir.includes('/.agent-gateway/')) {
+      return 'push-io-antigravity';
+    }
     return 'pull-antigravity';
   }
   if (vendor === 'opencode') return 'push-io-or-opencode';
@@ -574,6 +577,27 @@ export class JunctionStore {
     return row ? this.#sessionRow(row.session_key) : null;
   }
 
+  #rerouteQueuedDeliveriesToIo(sessionKey, oldRouteKind, nextRouteKind, nowIso) {
+    if (!IO_CAPABLE_ROUTES.has(nextRouteKind)) return 0;
+    if (oldRouteKind !== nextRouteKind) {
+      return this.db.prepare(`
+        UPDATE deliveries
+        SET route_kind = ?, retry_at = 0, updated_at = ?
+        WHERE recipient_session_key = ?
+          AND state = 'queued'
+          AND route_kind != ?
+      `).run(nextRouteKind, nowIso, sessionKey, nextRouteKind).changes;
+    }
+    return this.db.prepare(`
+      UPDATE deliveries
+      SET route_kind = ?, retry_at = 0, updated_at = ?
+      WHERE recipient_session_key = ?
+        AND state = 'queued'
+        AND attempt = 0
+        AND route_kind != ?
+    `).run(nextRouteKind, nowIso, sessionKey, nextRouteKind).changes;
+  }
+
   /**
    * Refresh last_seen_at and verified caller.meta on authenticated outbound RPC calls.
    * Never silently revives a deregistered tombstone; revives dormant/offline sessions on live calls.
@@ -621,9 +645,11 @@ export class JunctionStore {
     const { sessionTitle: rawSessionTitle, ...verifiedMeta } = rawVerifiedMeta;
     const hasMeta = Object.keys(verifiedMeta).length > 0;
     const existingMeta = parseJsonObject(existing.meta);
+    const oldRouteKind = initialRouteKind(existing.vendor, existingMeta);
     const mergedMeta = hasMeta ? mergeVerifiedSessionMeta(existing.vendor, existingMeta, verifiedMeta) : existingMeta;
     delete mergedMeta.sessionTitle;
     const nextPlatform = mergePlatform(existing.vendor, mergedMeta, existing.platform);
+    const nextRouteKind = initialRouteKind(existing.vendor, mergedMeta);
     const nextTitle = sanitizeSessionTitle(rawSessionTitle) || (existing.session_title ?? null);
 
     if (existing.status === 'deregistered') {
@@ -639,6 +665,10 @@ export class JunctionStore {
     const nextStatus = (existing.status === 'dormant' || existing.status === 'offline') ? 'active' : existing.status;
     this.db.prepare('UPDATE sessions SET meta = ?, platform = ?, session_title = ?, status = ?, last_seen_at = ? WHERE session_key = ?')
       .run(JSON.stringify(mergedMeta), nextPlatform, nextTitle, nextStatus, now, sessionKey);
+    const rerouted = this.#rerouteQueuedDeliveriesToIo(sessionKey, oldRouteKind, nextRouteKind, now);
+    if (rerouted > 0) {
+      this.events.emit('change');
+    }
   }
 
   /**
@@ -965,6 +995,8 @@ export class JunctionStore {
         : (existingSelf?.handle === handle && existingSelf?.allow_unregistered_senders ? 1 : 0);
 
       if (existingSelf) {
+        const oldRouteKind = initialRouteKind(vendor, existingMeta);
+        const nextRouteKind = initialRouteKind(vendor, nextMeta);
         this.db.prepare(`
           UPDATE sessions
           SET handle = ?, last_handle = ?, display_name = ?, description = ?,
@@ -976,6 +1008,7 @@ export class JunctionStore {
           JSON.stringify(tags), JSON.stringify(ownedRepos), platform, sessionTitle,
           allowUnregisteredSenders, JSON.stringify(nextMeta), now, sessionKey
         );
+        this.#rerouteQueuedDeliveriesToIo(sessionKey, oldRouteKind, nextRouteKind, now);
       } else {
         this.db.prepare(`
           INSERT INTO sessions(
@@ -1584,12 +1617,19 @@ export class JunctionStore {
       );
 
       let queuedCount = 0;
+      const warnings = [];
       for (const target of resolvedTargets) {
         const meta = parseJsonObject(target.meta);
         const deliveryId = randomUUID();
         const routeKind = initialRouteKind(target.vendor, meta);
         const initialState = (!wake && !IO_CAPABLE_ROUTES.has(routeKind)) ? 'deferred' : 'queued';
         if (initialState === 'queued') queuedCount += 1;
+        const targetPlatform = target.platform || detectPlatform(target.vendor, meta);
+        if (wake && routeKind === 'pull-antigravity' && targetPlatform === 'Antigravity CLI') {
+          warnings.push(
+            `Recipient "${target.handle || target.session_key}" is registered as Antigravity CLI (pull-antigravity); idle wakes only deliver if a local agy relay is attached to that session.`
+          );
+        }
         this.db.prepare(`
           INSERT INTO deliveries(
             id, message_id, recipient_session_key, recipient_handle, vendor, native_id,
@@ -1609,6 +1649,7 @@ export class JunctionStore {
       return {
         receipt: {
           ...this.readReceipt(caller, { messageId }, { syncMeta: false }),
+          ...(warnings.length > 0 ? { warnings } : {}),
           replayed: false,
         },
         shouldNotifyDispatcher: queuedCount > 0,
@@ -2194,8 +2235,12 @@ export class JunctionStore {
           requireThat(typeof item.metaPatch === 'object' && !Array.isArray(item.metaPatch), 'metaPatch must be an object');
           for (const [k, v] of Object.entries(item.metaPatch)) {
             requireThat(ALLOWED_LIVENESS_META_KEYS.has(k), `Disallowed metaPatch key: ${k}`);
-            if (nextMeta[k] !== v) {
-              nextMeta = { ...nextMeta, [k]: v };
+            let normalizedVal = v;
+            if (k === 'ioChatId') {
+              normalizedVal = requireString(v, 'metaPatch.ioChatId', { min: 1, max: 128 });
+            }
+            if (nextMeta[k] !== normalizedVal) {
+              nextMeta = { ...nextMeta, [k]: normalizedVal };
               changed = true;
             }
           }
@@ -2216,12 +2261,18 @@ export class JunctionStore {
           }
         }
 
+        const oldRouteKind = initialRouteKind(row.vendor, currentMeta);
+        const nextRouteKind = initialRouteKind(row.vendor, nextMeta);
         if (changed) {
           this.db.prepare(`
             UPDATE sessions
             SET last_seen_at = ?, status = ?, session_title = ?, platform = ?, meta = ?
             WHERE session_key = ?
           `).run(nextLastSeen, nextStatus, nextTitle, nextPlatform, JSON.stringify(nextMeta), sessionKey);
+          summary.updated += 1;
+        }
+        const rerouted = this.#rerouteQueuedDeliveriesToIo(sessionKey, oldRouteKind, nextRouteKind, nowIso);
+        if (rerouted > 0 && !changed) {
           summary.updated += 1;
         }
       }
@@ -2255,22 +2306,35 @@ export class JunctionStore {
   updateSessionRouteMeta(sessionKey, { platform = null, metaPatch = null } = {}) {
     const row = this.db.prepare('SELECT vendor, platform, meta FROM sessions WHERE session_key = ?').get(sessionKey);
     if (!row) return false;
-    let nextMeta = parseJsonObject(row.meta);
+    const oldMeta = parseJsonObject(row.meta);
+    let nextMeta = oldMeta;
     let changed = false;
     if (metaPatch && typeof metaPatch === 'object') {
       for (const [k, v] of Object.entries(metaPatch)) {
-        if (ALLOWED_LIVENESS_META_KEYS.has(k) && nextMeta[k] !== v) {
-          nextMeta = { ...nextMeta, [k]: v };
+        if (!ALLOWED_LIVENESS_META_KEYS.has(k)) continue;
+        const normalizedVal = k === 'ioChatId'
+          ? (typeof v === 'string' && v.trim() ? v.trim().slice(0, 128) : undefined)
+          : v;
+        if (normalizedVal !== undefined && nextMeta[k] !== normalizedVal) {
+          nextMeta = { ...nextMeta, [k]: normalizedVal };
           changed = true;
         }
       }
     }
     const nextPlatform = platform || mergePlatform(row.vendor, nextMeta, row.platform);
     if (nextPlatform !== row.platform) changed = true;
-    if (!changed) return false;
-    this.db.prepare('UPDATE sessions SET platform = ?, meta = ? WHERE session_key = ?')
-      .run(nextPlatform, JSON.stringify(nextMeta), sessionKey);
-    return true;
+    const oldRouteKind = initialRouteKind(row.vendor, oldMeta);
+    const nextRouteKind = initialRouteKind(row.vendor, nextMeta);
+    const nowIso = new Date().toISOString();
+    if (changed) {
+      this.db.prepare('UPDATE sessions SET platform = ?, meta = ? WHERE session_key = ?')
+        .run(nextPlatform, JSON.stringify(nextMeta), sessionKey);
+    }
+    const rerouted = this.#rerouteQueuedDeliveriesToIo(sessionKey, oldRouteKind, nextRouteKind, nowIso);
+    if (rerouted > 0) {
+      this.events.emit('change');
+    }
+    return changed || rerouted > 0;
   }
 
   // --- Server-push & pull-worker delivery lease API ---

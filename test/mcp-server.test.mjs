@@ -797,6 +797,158 @@ describe('MCP server identity resolution and live MCP transport', () => {
     assert.equal(ocAgent.meta.ioChatId, 'io-chat-oc-no-chan');
   });
 
+  it('preserves IO (Antigravity) and IO (Codex) routes across transient notify/lookupSession errors, caches positive lookups, and honors verified not_found', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'junction-v2-mcp-lookup-resilience-'));
+    const store = new JunctionStore(join(dir, 'junction.db'));
+    const token = 'mcp-lookup-resilience-token-0123456';
+    const agyId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const codexId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    const brandNewManagedAgyId = '12121212-1212-4121-8121-121212121212';
+    const agyMeta = {
+      'antigravity.google/conversation_id': agyId,
+      'antigravity.google/root_conversation_id': agyId,
+      'antigravity.google/artifacts_dir': `/home/kevin/.agent-gateway/accounts/google/test/.gemini/antigravity-cli/brain/${agyId}`,
+    };
+    const codexMeta = { 'openai/threadId': codexId };
+
+    let mode = 'found';
+    let lookupCount = 0;
+    const lookupErrors = [];
+    const fakeLookup = async ({ lane, nativeId }) => {
+      lookupCount += 1;
+      if (mode === 'error') {
+        return { status: 'error', reason: 'IO gateway lookup timeout', gatewayUrl: 'ws+unix:/tmp/fake.sock:/' };
+      }
+      if (mode === 'unsupported') {
+        return { status: 'unsupported', reason: 'IO gateway does not support notify/lookupSession (403)', gatewayUrl: 'ws+unix:/tmp/fake.sock:/' };
+      }
+      if (mode === 'not_found') {
+        return { status: 'not_found', gatewayUrl: 'ws+unix:/tmp/fake.sock:/' };
+      }
+      return {
+        status: 'found',
+        chatId: lane === 'antigravity' ? 'io-chat-agy-1' : 'io-chat-codex-res-1',
+        channel: 'production',
+        lane,
+        nativeId,
+        title: lane === 'antigravity' ? 'Advisor Chat' : 'Codex Chat',
+        cwd: '/home/kevin/work/junction',
+        ephemeral: false,
+        gatewayUrl: 'ws+unix:/tmp/fake.sock:/',
+      };
+    };
+
+    // Server A with TTL cache disabled to exercise every lookup outcome directly
+    const httpNoCache = createJunctionHttpServer(store, {
+      token,
+      ioGateways: [{ socketPath: '/tmp/fake-notify.sock' }],
+      ioSessionLookup: fakeLookup,
+      ioLookupCacheTtlMs: 0,
+      log: (entry) => {
+        if (entry.event === 'io_lookup.error') lookupErrors.push(entry);
+      },
+    });
+    await new Promise((resolve) => httpNoCache.listen(0, '127.0.0.1', resolve));
+    const urlNoCache = `http://127.0.0.1:${httpNoCache.address().port}/mcp`;
+
+    // Server B with 60s positive cache enabled
+    const httpCached = createJunctionHttpServer(store, {
+      token,
+      ioGateways: [{ socketPath: '/tmp/fake-notify.sock' }],
+      ioSessionLookup: fakeLookup,
+      ioLookupCacheTtlMs: 60_000,
+    });
+    await new Promise((resolve) => httpCached.listen(0, '127.0.0.1', resolve));
+    const urlCached = `http://127.0.0.1:${httpCached.address().port}/mcp`;
+
+    cleanups.push(async () => {
+      httpNoCache.closeIdleConnections?.();
+      httpCached.closeIdleConnections?.();
+      await new Promise((resolve) => httpNoCache.close(resolve));
+      await new Promise((resolve) => httpCached.close(resolve));
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const callMcp = async (mcpUrl, params) => {
+      const r = await fetch(mcpUrl, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params }),
+      });
+      assert.equal(r.status, 200);
+      return (await r.json()).result;
+    };
+
+    // 1. Register both IO Antigravity and IO Codex cleanly while lookup succeeds
+    const agyReg = JSON.parse((await callMcp(urlNoCache, {
+      name: 'register',
+      arguments: { handle: 'resilient-agy', description: 'IO Antigravity advisor.' },
+      _meta: agyMeta,
+    })).content[0].text);
+    assert.equal(agyReg.agent.platform, 'IO (Antigravity)');
+    assert.equal(agyReg.agent.routeKind, 'push-io-antigravity');
+    assert.equal(agyReg.agent.meta.ioGateway, true);
+    assert.equal(agyReg.agent.meta.ioChatId, 'io-chat-agy-1');
+
+    const codexReg = JSON.parse((await callMcp(urlNoCache, {
+      name: 'register',
+      arguments: { handle: 'resilient-codex', description: 'IO Codex manager.' },
+      _meta: codexMeta,
+    })).content[0].text);
+    assert.equal(codexReg.agent.platform, 'IO (Codex)');
+    assert.equal(codexReg.agent.routeKind, 'push-io-codex');
+
+    // 2. Transient timeout/error on subsequent MCP calls must NEVER downgrade IO (Antigravity) or IO (Codex)
+    mode = 'error';
+    await callMcp(urlNoCache, { name: 'list_agents', arguments: {}, _meta: agyMeta });
+    await callMcp(urlNoCache, { name: 'list_agents', arguments: {}, _meta: codexMeta });
+    assert.equal(store.getSessionByHandle('resilient-agy').platform, 'IO (Antigravity)');
+    assert.equal(store.getSessionByHandle('resilient-agy').routeKind, 'push-io-antigravity');
+    assert.equal(store.getSessionByHandle('resilient-agy').meta.ioGateway, true);
+    assert.equal(store.getSessionByHandle('resilient-codex').platform, 'IO (Codex)');
+    assert.equal(store.getSessionByHandle('resilient-codex').routeKind, 'push-io-codex');
+    assert.equal(lookupErrors.length, 2);
+
+    // 3. Unsupported lookup (older gateway 403) also preserves existing IO route
+    mode = 'unsupported';
+    await callMcp(urlNoCache, { name: 'list_agents', arguments: {}, _meta: agyMeta });
+    assert.equal(store.getSessionByHandle('resilient-agy').platform, 'IO (Antigravity)');
+    assert.equal(store.getSessionByHandle('resilient-agy').routeKind, 'push-io-antigravity');
+
+    // 4. Brand-new managed /.agent-gateway/ Antigravity registration during lookup outage still routes push-io-antigravity
+    mode = 'error';
+    const newAgyReg = JSON.parse((await callMcp(urlNoCache, {
+      name: 'register',
+      arguments: { handle: 'brand-new-managed-agy', description: 'Registered during transient lookup stall.' },
+      _meta: {
+        'antigravity.google/conversation_id': brandNewManagedAgyId,
+        'antigravity.google/root_conversation_id': brandNewManagedAgyId,
+        'antigravity.google/artifacts_dir': `/home/kevin/.agent-gateway/accounts/google/test/.gemini/antigravity-cli/brain/${brandNewManagedAgyId}`,
+      },
+    })).content[0].text);
+    assert.equal(newAgyReg.agent.routeKind, 'push-io-antigravity');
+    assert.equal(newAgyReg.agent.meta.ioGateway, undefined);
+
+    // 5. Verified not_found DOES downgrade (e.g., conversation genuinely moved out of IO)
+    mode = 'not_found';
+    await callMcp(urlNoCache, { name: 'list_agents', arguments: {}, _meta: agyMeta });
+    assert.equal(store.getSessionByHandle('resilient-agy').platform, 'Antigravity CLI');
+    assert.equal(store.getSessionByHandle('resilient-agy').routeKind, 'pull-antigravity');
+    assert.equal(store.getSessionByHandle('resilient-agy').meta.ioGateway, false);
+
+    // 6. Positive TTL cache serves repeated (lane, nativeId) calls without hitting notify.sock again
+    mode = 'found';
+    lookupCount = 0;
+    await callMcp(urlCached, { name: 'list_agents', arguments: {}, _meta: agyMeta });
+    assert.equal(lookupCount, 1);
+    assert.equal(store.getSessionByHandle('resilient-agy').platform, 'IO (Antigravity)');
+    mode = 'error';
+    await callMcp(urlCached, { name: 'list_agents', arguments: {}, _meta: agyMeta });
+    assert.equal(lookupCount, 1); // served from positive cache
+    assert.equal(store.getSessionByHandle('resilient-agy').platform, 'IO (Antigravity)');
+  });
+
   it('keeps executable bits and node shebang on every bin and scripts entrypoint', () => {
     const v2Root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
     for (const sub of ['bin', 'scripts']) {

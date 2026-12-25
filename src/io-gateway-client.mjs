@@ -461,7 +461,7 @@ export async function lookupIoGatewaySession({
   lane = null,
   nativeId = null,
   chatId = null,
-  timeoutMs = 2_000,
+  timeoutMs = 5_000,
 }) {
   const fallbackUrl = gatewayUrl || socketPath || '';
   const hasChatId = typeof chatId === 'string' && chatId.trim().length > 0;

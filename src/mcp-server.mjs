@@ -529,6 +529,7 @@ export function createJunctionMcpServer({
   token = null,
   dispatchRpc = null,
   lookupIoSession = null,
+  statelessHttp = false,
   claudeBindings = null,
   getClaudeBindings = null,
   codexAppAvailable = null,
@@ -590,8 +591,10 @@ export function createJunctionMcpServer({
         };
       }
 
-      // Enrich shared-process IO lanes (e.g. io-codex.service / shared OpenCode) via
-      // gateway-verified notify/lookupSession({ lane, nativeId }) when per-chat headers are absent.
+      // Enrich shared-process IO lanes (e.g. io-codex.service / shared OpenCode / headerless Antigravity)
+      // via gateway-verified notify/lookupSession({ lane, nativeId }) when per-chat headers are absent.
+      // On stateless HTTP POST /mcp, never let a transient lookup timeout/error assert ioGateway: false
+      // and downgrade an existing IO-hosted session to a non-IO pull/CLI route.
       if (
         typeof lookupIoSession === 'function'
         && caller.meta?.ioChatId === undefined
@@ -605,6 +608,13 @@ export function createJunctionMcpServer({
               ...caller,
               meta: applyIoLookupMeta(caller.vendor, caller.meta, looked),
             };
+          } else if (
+            statelessHttp
+            && caller.meta?.ioGateway === false
+            && (looked?.status === 'error' || looked?.status === 'unsupported')
+          ) {
+            const { ioGateway: _dropped, ...restMeta } = caller.meta;
+            caller = { ...caller, meta: restMeta };
           }
         }
       }

@@ -3,6 +3,7 @@ import { stat } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { inboxOwnerPid, validUnixInbox } from './claude-bindings.mjs';
+import { lookupIoGatewaySession } from './io-gateway-client.mjs';
 import { inspectOpenCodeSession } from './opencode-client.mjs';
 import { DEFAULT_DORMANT_AGE_MS } from './store.mjs';
 
@@ -88,6 +89,7 @@ export class LivenessMonitor {
     opencodeProbeCooldownMs = DEFAULT_OPENCODE_PROBE_COOLDOWN_MS,
     dormantAgeMs = DEFAULT_DORMANT_AGE_MS,
     inspectOpenCode = inspectOpenCodeSession,
+    lookupIoSession = lookupIoGatewaySession,
     isClaudePidAlive = defaultIsClaudePidAlive,
     existsImpl = existsSync,
     statImpl = stat,
@@ -104,6 +106,7 @@ export class LivenessMonitor {
     this.opencodeProbeCooldownMs = opencodeProbeCooldownMs;
     this.dormantAgeMs = dormantAgeMs;
     this.inspectOpenCode = inspectOpenCode;
+    this.lookupIoSession = lookupIoSession;
     this.isClaudePidAlive = isClaudePidAlive;
     this.existsImpl = existsImpl;
     this.statImpl = statImpl;
@@ -275,6 +278,56 @@ export class LivenessMonitor {
     return reports;
   }
 
+  async #checkIoHostedSessions() {
+    if (!Array.isArray(this.ioGateways) || this.ioGateways.length === 0 || typeof this.lookupIoSession !== 'function') {
+      return [];
+    }
+    const candidates = [
+      ...this.store.listSessionsForLiveness({ vendor: 'antigravity' })
+        .filter((s) => s.handle && (s.status === 'active' || s.status === 'dormant') && s.meta?.ioGateway !== true)
+        .map((s) => ({ session: s, lane: 'antigravity', platform: 'IO (Antigravity)' })),
+      ...this.store.listSessionsForLiveness({ vendor: 'codex' })
+        .filter((s) => s.handle && (s.status === 'active' || s.status === 'dormant') && s.meta?.ioGateway !== true)
+        .map((s) => ({ session: s, lane: 'codex', platform: 'IO (Codex)' })),
+    ];
+    if (candidates.length === 0) return [];
+
+    const reports = [];
+    for (const { session, lane, platform } of candidates) {
+      if (this.stopping) break;
+      for (const gw of this.ioGateways) {
+        if (!gw || (!gw.url && !gw.socketPath)) continue;
+        let res = null;
+        try {
+          res = await this.lookupIoSession({
+            gatewayUrl: gw.url ?? null,
+            socketPath: gw.socketPath ?? null,
+            tokenFile: gw.tokenFile ?? null,
+            lane,
+            nativeId: session.nativeId,
+          });
+        } catch {
+          res = null;
+        }
+        if (res?.status === 'found' && !res.ephemeral) {
+          reports.push({
+            sessionKey: session.sessionKey,
+            outcome: 'alive',
+            platform,
+            ...(res.title ? { sessionTitle: res.title } : {}),
+            metaPatch: {
+              ioGateway: true,
+              ...(res.chatId ? { ioChatId: res.chatId } : {}),
+              ...(lane === 'codex' ? { codexApp: false } : {}),
+            },
+          });
+          break;
+        }
+      }
+    }
+    return reports;
+  }
+
   async tick() {
     if (this.ticking) return null;
     this.ticking = true;
@@ -284,6 +337,9 @@ export class LivenessMonitor {
 
       const claudeReports = await this.#checkNonIoClaude(nowMs);
       reports.push(...claudeReports);
+
+      const ioReports = await this.#checkIoHostedSessions();
+      reports.push(...ioReports);
 
       const ocSessions = this.store.listSessionsForLiveness({ vendor: 'opencode' });
       for (const s of ocSessions) {
@@ -298,7 +354,7 @@ export class LivenessMonitor {
       const dormantSummary = this.store.sweepDormant({ dormantAfterMs: this.dormantAgeMs, nowMs });
 
       const result = { ...livenessSummary, ...dormantSummary };
-      if (result.deregistered || result.markedOffline || result.revived || result.markedDormant) {
+      if (result.deregistered || result.markedOffline || result.revived || result.updated || result.markedDormant) {
         this.log({ event: 'liveness.tick', ...result });
       }
       return result;

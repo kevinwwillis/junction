@@ -716,4 +716,77 @@ describe('JunctionStore', () => {
       store.close();
     }
   });
+
+  it('reroutes stale queued pull deliveries on IO route upgrade and warns when waking Antigravity CLI pull-only recipients', () => {
+    const store = makeStore();
+    try {
+      const sender = { vendor: 'claude-code', nativeId: '11111111-1111-1111-1111-111111111111', meta: { ioGateway: true } };
+      const agyCliId = '22222222-2222-2222-2222-222222222222';
+      const agyDesktopId = '33333333-3333-3333-3333-333333333333';
+      const cliTarget = {
+        vendor: 'antigravity',
+        nativeId: agyCliId,
+        meta: {
+          ioGateway: false,
+          appDataDir: '/home/k/.gemini/antigravity-cli',
+          recordsDir: `/home/k/.gemini/antigravity-cli/brain/${agyCliId}`,
+        },
+      };
+      const desktopTarget = {
+        vendor: 'antigravity',
+        nativeId: agyDesktopId,
+        meta: {
+          ioGateway: false,
+          appDataDir: '/home/k/.gemini/antigravity',
+          recordsDir: `/home/k/.gemini/antigravity/brain/${agyDesktopId}`,
+        },
+      };
+
+      store.register(sender, { handle: 'coordinator', description: 'Coordinates advisors.' });
+      store.register(cliTarget, { handle: 'advisor-cli', description: 'Mislabeled Antigravity CLI advisor.' });
+      store.register(desktopTarget, { handle: 'advisor-desktop', description: 'Antigravity Desktop advisor.' });
+
+      // Waking send to Antigravity CLI emits an explicit warning; Desktop send emits no warning; silent send emits no warning
+      const cliSent = store.sendMessage(sender, { recipients: ['advisor-cli'], text: 'Wake check!' });
+      assert.equal(cliSent.deliveries[0].routeKind, 'pull-antigravity');
+      assert.equal(cliSent.warnings?.length, 1);
+      assert.match(cliSent.warnings[0], /advisor-cli.*Antigravity CLI/i);
+
+      const desktopSent = store.sendMessage(sender, { recipients: ['advisor-desktop'], text: 'Desktop wake' });
+      assert.equal(desktopSent.warnings, undefined);
+
+      const silentCli = store.sendMessage(sender, { recipients: ['advisor-cli'], wake: false, text: 'Silent note' });
+      assert.equal(silentCli.warnings, undefined);
+      assert.equal(silentCli.deliveries[0].state, 'deferred');
+
+      // Upgrading advisor-cli to IO (Antigravity) via syncCallerMeta atomically reroutes the queued pull-antigravity delivery
+      // to push-io-antigravity (while keeping the already-deferred silent delivery deferred!)
+      let changeCount = 0;
+      store.events.on('change', () => { changeCount += 1; });
+      store.syncCallerMeta({
+        vendor: 'antigravity',
+        nativeId: agyCliId,
+        meta: {
+          ioGateway: true,
+          ioChatId: 'io-chat-advisor-cli',
+          appDataDir: '/home/k/.gemini/antigravity-cli',
+          recordsDir: `/home/k/.gemini/antigravity-cli/brain/${agyCliId}`,
+        },
+      });
+      assert.ok(changeCount >= 1);
+      assert.equal(store.readReceipt(sender, { messageId: cliSent.messageId }).deliveries[0].routeKind, 'push-io-antigravity');
+      assert.equal(store.readReceipt(sender, { messageId: silentCli.messageId }).deliveries[0].state, 'deferred');
+
+      // A PushDispatcher 404 fallback (attempt >= 1, route_kind = 'pull-antigravity') is NOT bounced back on subsequent IO syncCallerMeta
+      store.db.prepare("UPDATE deliveries SET route_kind = 'pull-antigravity', attempt = 1 WHERE message_id = ?").run(cliSent.messageId);
+      store.syncCallerMeta({
+        vendor: 'antigravity',
+        nativeId: agyCliId,
+        meta: { ioGateway: true, ioChatId: 'io-chat-advisor-cli' },
+      });
+      assert.equal(store.readReceipt(sender, { messageId: cliSent.messageId }).deliveries[0].routeKind, 'pull-antigravity');
+    } finally {
+      store.close();
+    }
+  });
 });

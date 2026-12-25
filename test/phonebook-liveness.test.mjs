@@ -560,4 +560,108 @@ describe('Zero-token Tier 1 liveness (Antigravity sidecar, non-IO Claude, and Op
     });
     assert.equal(res.status, 'error');
   });
+
+  it('reconciles mislabeled non-IO Antigravity and Codex sessions against configured IO gateways without reviving dormant status', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'junction-v2-io-reconcile-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new JunctionStore(join(dir, 'junction.db'));
+    cleanups.push(() => store.close());
+
+    const activeAgyId = '11111111-1111-4111-8111-111111111111';
+    const dormantAgyId = '22222222-2222-4222-8222-222222222222';
+    const desktopOnlyId = '33333333-3333-4333-8333-333333333333';
+    const mislabeledCodexId = '44444444-4444-4444-8444-444444444444';
+    const sender = { vendor: 'claude-code', nativeId: '55555555-5555-4555-8555-555555555555', meta: { ioGateway: true } };
+
+    store.register(sender, { handle: 'sender-mgr', description: 'Sends messages.' });
+    store.register(
+      {
+        vendor: 'antigravity',
+        nativeId: activeAgyId,
+        meta: { ioGateway: false, appDataDir: '/home/k/.gemini/antigravity-cli', recordsDir: `/home/k/.gemini/antigravity-cli/brain/${activeAgyId}` },
+      },
+      { handle: 'active-mislabeled-agy', description: 'Active IO Antigravity mislabeled as CLI.' }
+    );
+    store.register(
+      {
+        vendor: 'antigravity',
+        nativeId: dormantAgyId,
+        meta: { ioGateway: false, appDataDir: '/home/k/.gemini/antigravity', recordsDir: `/home/k/.gemini/antigravity/brain/${dormantAgyId}` },
+      },
+      { handle: 'dormant-mislabeled-agy', description: 'Dormant IO Antigravity mislabeled as Desktop.' }
+    );
+    store.register(
+      {
+        vendor: 'antigravity',
+        nativeId: desktopOnlyId,
+        meta: { ioGateway: false, appDataDir: '/home/k/.gemini/antigravity', recordsDir: `/home/k/.gemini/antigravity/brain/${desktopOnlyId}` },
+      },
+      { handle: 'true-desktop-agy', description: 'True Antigravity Desktop session.' }
+    );
+    store.register(
+      {
+        vendor: 'codex',
+        nativeId: mislabeledCodexId,
+        meta: { ioGateway: false, codexApp: false },
+      },
+      { handle: 'mislabeled-codex', description: 'IO Codex mislabeled as Codex CLI.' }
+    );
+
+    // Mark dormant-mislabeled-agy dormant
+    const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+    store.db.prepare("UPDATE sessions SET status = 'dormant', last_seen_at = ? WHERE handle = ?").run(tenDaysAgo, 'dormant-mislabeled-agy');
+
+    // Queue a stuck pull-antigravity delivery for active-mislabeled-agy before reconciliation
+    const stuckMsg = store.sendMessage(sender, { recipients: ['active-mislabeled-agy'], text: 'Queued before heal' });
+    assert.equal(stuckMsg.deliveries[0].routeKind, 'pull-antigravity');
+
+    const monitor = new LivenessMonitor(store, {
+      ioGateways: [{ socketPath: '/tmp/fake-prod-notify.sock' }],
+      lookupIoSession: async ({ lane, nativeId }) => {
+        if (lane === 'antigravity' && nativeId === activeAgyId) {
+          return { status: 'found', chatId: 'chat-active-agy', lane, nativeId, title: 'Healed Advisor', ephemeral: false };
+        }
+        if (lane === 'antigravity' && nativeId === dormantAgyId) {
+          return { status: 'found', chatId: 'chat-dormant-agy', lane, nativeId, title: 'Dormant IO Docs', ephemeral: false };
+        }
+        if (lane === 'codex' && nativeId === mislabeledCodexId) {
+          return { status: 'found', chatId: 'chat-codex-1', lane, nativeId, title: 'Healed Codex', ephemeral: false };
+        }
+        return { status: 'not_found' };
+      },
+      inspectOpenCode: async () => ({ status: 'unreachable' }),
+    });
+
+    const tick = await monitor.tick();
+    assert.equal(tick.updated, 3);
+    assert.equal(tick.revived, 0);
+
+    // Active mislabeled Antigravity healed to IO (Antigravity) + queued delivery rerouted to push-io-antigravity
+    const healedActive = store.getSessionByHandle('active-mislabeled-agy');
+    assert.equal(healedActive.platform, 'IO (Antigravity)');
+    assert.equal(healedActive.routeKind, 'push-io-antigravity');
+    assert.equal(healedActive.meta.ioGateway, true);
+    assert.equal(healedActive.meta.ioChatId, 'chat-active-agy');
+    assert.equal(healedActive.sessionTitle, 'Healed Advisor');
+    assert.equal(store.readReceipt(sender, { messageId: stuckMsg.messageId }).deliveries[0].routeKind, 'push-io-antigravity');
+
+    // Dormant mislabeled Antigravity healed to IO (Antigravity) WITHOUT falsely reviving dormant -> active
+    const healedDormant = store.getSessionByHandle('dormant-mislabeled-agy');
+    assert.equal(healedDormant.platform, 'IO (Antigravity)');
+    assert.equal(healedDormant.routeKind, 'push-io-antigravity');
+    assert.equal(healedDormant.status, 'dormant');
+    assert.equal(healedDormant.meta.ioChatId, 'chat-dormant-agy');
+
+    // True Desktop Antigravity stays untouched
+    const desktopRow = store.getSessionByHandle('true-desktop-agy');
+    assert.equal(desktopRow.platform, 'Antigravity Desktop');
+    assert.equal(desktopRow.routeKind, 'pull-antigravity');
+
+    // Mislabeled Codex healed to IO (Codex)
+    const healedCodex = store.getSessionByHandle('mislabeled-codex');
+    assert.equal(healedCodex.platform, 'IO (Codex)');
+    assert.equal(healedCodex.routeKind, 'push-io-codex');
+    assert.equal(healedCodex.meta.ioGateway, true);
+    assert.equal(healedCodex.meta.ioChatId, 'chat-codex-1');
+  });
 });

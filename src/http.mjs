@@ -92,12 +92,30 @@ export function createJunctionHttpServer(store, {
   getClaudeBindings = null,
   ioGateways = [],
   ioSessionLookup = lookupIoGatewaySession,
+  ioLookupCacheTtlMs = 60_000,
   log = () => {},
 } = {}) {
   requireThat(typeof token === 'string' && token.length >= 16, 'Server token must be at least 16 characters');
 
+  const ioLookupCache = new Map();
+  const MAX_IO_LOOKUP_CACHE = 500;
+  const cacheTtlMs = Number.isFinite(ioLookupCacheTtlMs) && ioLookupCacheTtlMs > 0 ? ioLookupCacheTtlMs : 0;
+
   const lookupIoSession = Array.isArray(ioGateways) && ioGateways.length > 0 && typeof ioSessionLookup === 'function'
     ? async ({ lane = null, nativeId = null, chatId = null } = {}) => {
+        const cacheKey = cacheTtlMs > 0 && !chatId && lane && nativeId ? `${lane}:${nativeId}` : null;
+        if (cacheKey) {
+          const cached = ioLookupCache.get(cacheKey);
+          if (cached) {
+            if (Date.now() < cached.expiresAt) {
+              return { ...cached.value };
+            }
+            ioLookupCache.delete(cacheKey);
+          }
+        }
+        let anyError = false;
+        let anyUnsupported = false;
+        let lastReason = null;
         for (const gw of ioGateways) {
           if (!gw || (!gw.url && !gw.socketPath)) continue;
           try {
@@ -110,13 +128,41 @@ export function createJunctionHttpServer(store, {
               chatId,
             });
             if (res?.status === 'found') {
-              return { found: true, ...res };
+              const value = { found: true, ...res };
+              if (cacheKey) {
+                if (ioLookupCache.size >= MAX_IO_LOOKUP_CACHE) {
+                  const oldestKey = ioLookupCache.keys().next().value;
+                  if (oldestKey !== undefined) ioLookupCache.delete(oldestKey);
+                }
+                ioLookupCache.set(cacheKey, { value, expiresAt: Date.now() + cacheTtlMs });
+              }
+              return value;
             }
-          } catch {
-            // Non-fatal: try next configured gateway or fall back to headers/fail closed
+            if (res?.status === 'error') {
+              anyError = true;
+              lastReason = res.reason || 'IO gateway lookup error';
+            } else if (res?.status === 'unsupported') {
+              anyUnsupported = true;
+              if (!lastReason) lastReason = res.reason || 'IO gateway lookup unsupported';
+            }
+          } catch (err) {
+            anyError = true;
+            lastReason = err instanceof Error ? err.message : String(err);
           }
         }
-        return { found: false };
+        if (anyError) {
+          log({
+            event: 'io_lookup.error',
+            lane: lane || null,
+            hasChatId: Boolean(chatId),
+            reason: lastReason,
+          });
+          return { found: false, status: 'error', reason: lastReason };
+        }
+        if (anyUnsupported) {
+          return { found: false, status: 'unsupported', reason: lastReason };
+        }
+        return { found: false, status: 'not_found' };
       }
     : null;
 
@@ -148,6 +194,7 @@ export function createJunctionHttpServer(store, {
           claudeBindings,
           getClaudeBindings,
           lookupIoSession,
+          statelessHttp: true,
           codexAppAvailable: false,
           env: mcpEnv,
           dispatchRpc: ({ method, caller, args }) => {
