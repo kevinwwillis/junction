@@ -19,8 +19,12 @@ export const MANAGER_HANDLE = 'junction-manager';
 export const VENDORS = new Set(['antigravity', 'claude-code', 'opencode', 'codex', 'io']);
 export const SESSION_STATUSES = new Set(['active', 'dormant', 'offline', 'deregistered']);
 export const DESCRIPTION_SOURCES = new Set(['agent', 'placeholder']);
+export const SPACE_KINDS = new Set(['general', 'team']);
+export const SENDER_KINDS = new Set(['agent', 'human', 'system']);
+export const DELIVERY_MODES = new Set(['queue', 'steer']);
 export const FEEDBACK_KINDS = new Set(['bug', 'feature', 'friction', 'suggestion']);
 export const FEEDBACK_STATUSES = new Set(['open', 'triaged', 'resolved', 'wontfix']);
+export const MAX_IMPORT_BATCH = 500;
 export const VALID_ROUTE_KINDS = new Set([
   'pull-antigravity',
   'push-io-antigravity',
@@ -284,7 +288,14 @@ export class JunctionStore {
       CREATE TABLE IF NOT EXISTS spaces (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'general',
+        managed_by TEXT,
+        team_run_id TEXT,
+        is_private INTEGER NOT NULL DEFAULT 0,
         default_wake INTEGER NOT NULL DEFAULT 1,
+        next_seq INTEGER NOT NULL DEFAULT 1,
+        paused INTEGER NOT NULL DEFAULT 0,
+        pause_reason TEXT,
         created_by TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
@@ -331,11 +342,14 @@ export class JunctionStore {
         id TEXT PRIMARY KEY,
         sender_session_key TEXT NOT NULL,
         sender_handle TEXT NOT NULL,
+        sender_kind TEXT NOT NULL DEFAULT 'agent',
         client_key TEXT NOT NULL,
         space TEXT NOT NULL REFERENCES spaces(id),
+        seq INTEGER,
         reply_to TEXT,
         broadcast INTEGER NOT NULL DEFAULT 0,
         wake INTEGER NOT NULL DEFAULT 1,
+        delivery_mode TEXT NOT NULL DEFAULT 'queue',
         text TEXT NOT NULL,
         recipients_json TEXT NOT NULL,
         sender_meta_json TEXT,
@@ -396,6 +410,27 @@ export class JunctionStore {
     const spaceCols = new Set(this.db.prepare('PRAGMA table_info(spaces)').all().map((c) => c.name));
     if (!spaceCols.has('default_wake')) {
       this.db.exec('ALTER TABLE spaces ADD COLUMN default_wake INTEGER NOT NULL DEFAULT 1');
+    }
+    if (!spaceCols.has('kind')) {
+      this.db.exec("ALTER TABLE spaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'general'");
+    }
+    if (!spaceCols.has('managed_by')) {
+      this.db.exec('ALTER TABLE spaces ADD COLUMN managed_by TEXT');
+    }
+    if (!spaceCols.has('team_run_id')) {
+      this.db.exec('ALTER TABLE spaces ADD COLUMN team_run_id TEXT');
+    }
+    if (!spaceCols.has('is_private')) {
+      this.db.exec('ALTER TABLE spaces ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!spaceCols.has('next_seq')) {
+      this.db.exec('ALTER TABLE spaces ADD COLUMN next_seq INTEGER NOT NULL DEFAULT 1');
+    }
+    if (!spaceCols.has('paused')) {
+      this.db.exec('ALTER TABLE spaces ADD COLUMN paused INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!spaceCols.has('pause_reason')) {
+      this.db.exec('ALTER TABLE spaces ADD COLUMN pause_reason TEXT');
     }
 
     const delCols = new Set(this.db.prepare('PRAGMA table_info(deliveries)').all().map((c) => c.name));
@@ -460,6 +495,16 @@ export class JunctionStore {
     if (!msgCols.has('wake')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN wake INTEGER NOT NULL DEFAULT 1');
     }
+    if (!msgCols.has('seq')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN seq INTEGER');
+    }
+    if (!msgCols.has('sender_kind')) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN sender_kind TEXT NOT NULL DEFAULT 'agent'");
+    }
+    if (!msgCols.has('delivery_mode')) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'queue'");
+    }
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_space_seq ON messages(space, seq) WHERE seq IS NOT NULL');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status)');
 
     // Backfill platform and last_handle for pre-Phonebook sessions
@@ -498,12 +543,15 @@ export class JunctionStore {
     ).get(sessionKey).n;
   }
 
-  #formatSessionRow(row, { includeMeta = true, nowMs = Date.now() } = {}) {
+  #formatSessionRow(row, { includeMeta = true, nowMs = Date.now(), hiddenPrivateSpaces = null } = {}) {
     if (!row) return null;
     const meta = parseJsonObject(row.meta);
-    const spaces = this.db.prepare('SELECT space_id FROM space_members WHERE session_key = ? ORDER BY space_id')
+    let spaces = this.db.prepare('SELECT space_id FROM space_members WHERE session_key = ? ORDER BY space_id')
       .all(row.session_key)
       .map((r) => r.space_id);
+    if (hiddenPrivateSpaces && hiddenPrivateSpaces.size > 0) {
+      spaces = spaces.filter((id) => !hiddenPrivateSpaces.has(id));
+    }
     const base = {
       sessionKey: row.session_key,
       vendor: row.vendor,
@@ -1658,7 +1706,7 @@ export class JunctionStore {
 
     if (action === 'list') {
       requireThat(args.defaultWake === undefined, 'defaultWake is only valid for action "create" or "update"');
-      return { spaces: this.listSpaces(), joined: self.spaces };
+      return { spaces: this.listSpaces({ viewerSessionKey: sessionKey }), joined: self.spaces };
     }
 
     const spaceId = requireSlug(args.space, 'space');
@@ -1675,7 +1723,20 @@ export class JunctionStore {
       );
       return this.transaction(() => {
         const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
-        if (!existing) {
+        if (existing) {
+          requireThat(
+            !existing.managed_by,
+            `Space "${spaceId}" is managed automatically by ${existing.managed_by}`,
+            'FORBIDDEN',
+            403
+          );
+          if (existing.is_private === 1) {
+            const isMember = Boolean(
+              this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey)
+            );
+            requireThat(isMember, `Space "${spaceId}" is private`, 'FORBIDDEN', 403);
+          }
+        } else {
           this.db.prepare('INSERT INTO spaces(id, name, default_wake, created_by, created_at) VALUES(?, ?, ?, ?, ?)')
             .run(spaceId, name, requestedDefaultWake ? 1 : 0, sessionKey, now);
         }
@@ -1705,6 +1766,12 @@ export class JunctionStore {
         const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
         requireThat(existing, `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
         requireThat(
+          !existing.managed_by,
+          `Space "${spaceId}" is managed automatically by ${existing.managed_by}`,
+          'FORBIDDEN',
+          403
+        );
+        requireThat(
           this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey),
           `You must be a member of space "${spaceId}" to update it`,
           'FORBIDDEN',
@@ -1729,6 +1796,18 @@ export class JunctionStore {
       return this.transaction(() => {
         const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
         requireThat(existing, `Space "${spaceId}" does not exist. Create it first with action: "create".`, 'NOT_FOUND', 404);
+        requireThat(
+          !existing.managed_by,
+          `Membership for space "${spaceId}" is managed automatically by ${existing.managed_by}`,
+          'FORBIDDEN',
+          403
+        );
+        if (existing.is_private === 1) {
+          const isMember = Boolean(
+            this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey)
+          );
+          requireThat(isMember, `Space "${spaceId}" does not exist. Create it first with action: "create".`, 'NOT_FOUND', 404);
+        }
         this.db.prepare('INSERT OR IGNORE INTO space_members(space_id, session_key, joined_at) VALUES(?, ?, ?)')
           .run(spaceId, sessionKey, now);
         return { space: spaceId, name: existing.name, defaultWake: Boolean(existing.default_wake), joined: true };
@@ -1736,30 +1815,90 @@ export class JunctionStore {
     }
 
     requireThat(spaceId !== DEFAULT_SPACE, `Cannot leave default space "${DEFAULT_SPACE}"`);
+    const leaveSpace = this.db.prepare('SELECT managed_by FROM spaces WHERE id = ?').get(spaceId);
+    if (leaveSpace?.managed_by) {
+      throw new JunctionError('FORBIDDEN', `Membership for space "${spaceId}" is managed automatically by ${leaveSpace.managed_by}`, 403);
+    }
     this.db.prepare('DELETE FROM space_members WHERE space_id = ? AND session_key = ?')
       .run(spaceId, sessionKey);
     return { space: spaceId, joined: false };
   }
 
-  listSpaces() {
-    return this.db.prepare(`
-      SELECT s.id, s.name, s.default_wake, s.created_at, COUNT(m.session_key) AS member_count
-      FROM spaces s
-      LEFT JOIN space_members m ON m.space_id = s.id
-      GROUP BY s.id
-      ORDER BY s.id
-    `).all().map((r) => ({
+  #hiddenPrivateSpacesFor(viewerSessionKey) {
+    const privateRows = this.db.prepare('SELECT id FROM spaces WHERE is_private = 1').all();
+    if (privateRows.length === 0) return new Set();
+    const memberSet = viewerSessionKey
+      ? new Set(
+          this.db.prepare('SELECT space_id FROM space_members WHERE session_key = ?')
+            .all(viewerSessionKey)
+            .map((r) => r.space_id)
+        )
+      : new Set();
+    const hidden = new Set();
+    for (const r of privateRows) {
+      if (!memberSet.has(r.id)) hidden.add(r.id);
+    }
+    return hidden;
+  }
+
+  #formatSpaceRow(r, { includeTeamMeta = false } = {}) {
+    const base = {
       id: r.id,
       name: r.name,
       defaultWake: Boolean(r.default_wake),
-      memberCount: r.member_count,
+      memberCount: r.member_count ?? 0,
       createdAt: r.created_at,
-    }));
+    };
+    if (includeTeamMeta || r.kind === 'team' || r.managed_by || r.is_private || r.paused) {
+      base.kind = r.kind || 'general';
+      base.managedBy = r.managed_by ?? null;
+      base.teamRunId = r.team_run_id ?? null;
+      base.isPrivate = Boolean(r.is_private);
+      base.paused = Boolean(r.paused);
+      base.pauseReason = r.pause_reason ?? null;
+      base.nextSeq = r.next_seq ?? 1;
+    }
+    return base;
+  }
+
+  listSpaces({ viewerSessionKey = null, includePrivate = false } = {}) {
+    let rows;
+    if (includePrivate) {
+      rows = this.db.prepare(`
+        SELECT s.*, COUNT(m.session_key) AS member_count
+        FROM spaces s
+        LEFT JOIN space_members m ON m.space_id = s.id
+        GROUP BY s.id
+        ORDER BY s.id
+      `).all();
+    } else if (viewerSessionKey) {
+      rows = this.db.prepare(`
+        SELECT s.*, COUNT(m.session_key) AS member_count
+        FROM spaces s
+        LEFT JOIN space_members m ON m.space_id = s.id
+        WHERE s.is_private = 0
+           OR EXISTS (SELECT 1 FROM space_members vm WHERE vm.space_id = s.id AND vm.session_key = ?)
+        GROUP BY s.id
+        ORDER BY s.id
+      `).all(viewerSessionKey);
+    } else {
+      rows = this.db.prepare(`
+        SELECT s.*, COUNT(m.session_key) AS member_count
+        FROM spaces s
+        LEFT JOIN space_members m ON m.space_id = s.id
+        WHERE s.is_private = 0
+        GROUP BY s.id
+        ORDER BY s.id
+      `).all();
+    }
+    return rows.map((r) => this.#formatSpaceRow(r, { includeTeamMeta: includePrivate }));
   }
 
   listAgents(caller, args = {}) {
     requirePlainObject(args, ['space', 'query', 'includeInactive', 'includeUnnamed', 'verbose']);
     if (caller) this.syncCallerMeta(caller);
+    const selfKey = caller ? sessionKeyOf(caller.vendor, caller.nativeId) : null;
+    const isAdminHttp = caller === null;
     const space = args.space !== undefined ? requireSlug(args.space, 'space') : null;
     const query = args.query !== undefined ? requireString(args.query, 'query', { min: 1, max: 200 }).toLowerCase() : null;
     const queryTokens = query ? query.split(/\s+/).filter(Boolean) : [];
@@ -1769,7 +1908,14 @@ export class JunctionStore {
 
     let rows;
     if (space) {
-      requireThat(this.db.prepare('SELECT 1 FROM spaces WHERE id = ?').get(space), `Space "${space}" does not exist`, 'NOT_FOUND', 404);
+      const spaceRow = this.db.prepare('SELECT id, is_private FROM spaces WHERE id = ?').get(space);
+      requireThat(spaceRow, `Space "${space}" does not exist`, 'NOT_FOUND', 404);
+      if (!isAdminHttp && spaceRow.is_private === 1) {
+        const isMember = Boolean(
+          selfKey && this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(space, selfKey)
+        );
+        requireThat(isMember, `Space "${space}" does not exist`, 'NOT_FOUND', 404);
+      }
       rows = this.db.prepare(`
         SELECT s.* FROM sessions s
         JOIN space_members m ON m.session_key = s.session_key
@@ -1780,7 +1926,7 @@ export class JunctionStore {
     }
 
     const nowMs = Date.now();
-    const isAdminHttp = caller === null;
+    const hiddenPrivateSpaces = isAdminHttp ? null : this.#hiddenPrivateSpacesFor(selfKey);
     const agents = rows
       .filter((r) => {
         const status = r.status || 'active';
@@ -1789,7 +1935,7 @@ export class JunctionStore {
         return r.handle !== null && (status === 'active' || status === 'dormant');
       })
       .map((r) => {
-        const formatted = this.#formatSessionRow(r, { includeMeta: false, nowMs });
+        const formatted = this.#formatSessionRow(r, { includeMeta: false, nowMs, hiddenPrivateSpaces });
         if (isAdminHttp && verbose) {
           const parsedMeta = parseJsonObject(r.meta);
           const safeMeta = {};
@@ -1824,9 +1970,9 @@ export class JunctionStore {
         return aName.localeCompare(bName);
       });
 
-    const selfKey = caller ? sessionKeyOf(caller.vendor, caller.nativeId) : null;
     const rawSelf = selfKey ? this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(selfKey) : null;
     const deregisteredHint = this.#buildDeregisteredHint(rawSelf);
+    const visibleSpaces = this.listSpaces({ viewerSessionKey: selfKey, includePrivate: isAdminHttp });
 
     if (verbose) {
       return {
@@ -1834,7 +1980,7 @@ export class JunctionStore {
         ...(deregisteredHint ? { deregisteredHint } : {}),
         space: space || 'all',
         ...(query ? { query } : {}),
-        spaces: this.listSpaces(),
+        spaces: visibleSpaces,
         agents,
         observedAt: new Date(nowMs).toISOString(),
       };
@@ -1847,14 +1993,14 @@ export class JunctionStore {
       ...(deregisteredHint ? { deregisteredHint } : {}),
       ...(space ? { space } : {}),
       ...(query ? { query } : {}),
-      spaces: this.listSpaces().map((s) => s.id),
+      spaces: visibleSpaces.map((s) => s.id),
       count: compactAgents.length,
       agents: compactAgents,
     };
   }
 
   sendMessage(caller, args = {}) {
-    requirePlainObject(args, ['recipients', 'text', 'space', 'replyTo', 'broadcast', 'clientMessageId', 'wake']);
+    requirePlainObject(args, ['recipients', 'text', 'space', 'replyTo', 'broadcast', 'clientMessageId', 'wake', 'delivery']);
     this.syncCallerMeta(caller);
     const senderKey = sessionKeyOf(caller.vendor, caller.nativeId);
     const rawSender = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(senderKey);
@@ -1876,6 +2022,10 @@ export class JunctionStore {
       : randomUUID();
     const broadcast = requireOptionalBoolean(args.broadcast, false, 'broadcast');
     const requestedWake = args.wake !== undefined ? requireOptionalBoolean(args.wake, true, 'wake') : null;
+    const deliveryMode = args.delivery !== undefined
+      ? requireString(args.delivery, 'delivery', { min: 1, max: 20 })
+      : 'queue';
+    requireThat(DELIVERY_MODES.has(deliveryMode), 'delivery must be "queue" or "steer"');
 
     const result = this.transaction(() => {
       let spaceId = args.space !== undefined ? requireSlug(args.space, 'space') : DEFAULT_SPACE;
@@ -1914,8 +2064,12 @@ export class JunctionStore {
         } else {
           parent = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(replyTo);
           requireThat(parent, `Parent message "${replyTo}" not found`, 'NOT_FOUND', 404);
+          const parentSpace = this.db.prepare('SELECT kind, is_private FROM spaces WHERE id = ?').get(parent.space);
+          const isTeamMemberOfParentSpace = parentSpace?.kind === 'team'
+            && Boolean(this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(parent.space, senderKey));
           const isSenderOrRecipient = parent.sender_session_key === senderKey
-            || !!this.db.prepare('SELECT 1 FROM deliveries WHERE message_id = ? AND recipient_session_key = ?').get(replyTo, senderKey);
+            || !!this.db.prepare('SELECT 1 FROM deliveries WHERE message_id = ? AND recipient_session_key = ?').get(replyTo, senderKey)
+            || isTeamMemberOfParentSpace;
           requireThat(isSenderOrRecipient, 'Cannot reply to a message you were not part of', 'FORBIDDEN', 403);
           if (args.space !== undefined) {
             requireThat(spaceId === parent.space, `replyTo belongs to space "${parent.space}", not "${spaceId}"`);
@@ -1923,7 +2077,11 @@ export class JunctionStore {
           spaceId = parent.space;
           if (targetSpecs === undefined && !broadcast) {
             requireThat(parent.sender_session_key !== 'system', 'Cannot reply directly to a system message without explicit recipients');
-            targetSpecs = [parent.sender_session_key];
+            if (parent.sender_kind === 'human') {
+              targetSpecs = [];
+            } else {
+              targetSpecs = [parent.sender_session_key];
+            }
           }
         }
       }
@@ -1932,12 +2090,20 @@ export class JunctionStore {
         throwUnregistered(`Unregistered sessions can only send to open-intake agents in space "${DEFAULT_SPACE}".`);
       }
 
-      const spaceRow = this.db.prepare('SELECT id, default_wake FROM spaces WHERE id = ?').get(spaceId);
+      const spaceRow = this.db.prepare('SELECT id, kind, is_private, default_wake, next_seq, paused, pause_reason FROM spaces WHERE id = ?').get(spaceId);
       requireThat(spaceRow, `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
+      const isTeamSpace = spaceRow.kind === 'team';
+      const isSpacePaused = isTeamSpace && spaceRow.paused === 1;
       const wake = requestedWake !== null ? requestedWake : Boolean(spaceRow.default_wake);
       if (isRegisteredSender) {
+        const isMember = Boolean(
+          this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, senderKey)
+        );
+        if (!isMember && spaceRow.is_private === 1) {
+          throw new JunctionError('NOT_FOUND', `Space "${spaceId}" does not exist`, 404);
+        }
         requireThat(
-          this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, senderKey),
+          isMember,
           `You are not a member of space "${spaceId}". Join it with manage_space first.`,
           'FORBIDDEN',
           403
@@ -1949,81 +2115,86 @@ export class JunctionStore {
       let recipientKeys = null;
       const parentSenderMeta = parent?.sender_meta_json ? parseJsonObject(parent.sender_meta_json) : null;
       if (!broadcast) {
-        if (!Array.isArray(targetSpecs) || targetSpecs.length < 1 || targetSpecs.length > 64) {
-          if (!isRegisteredSender) {
-            throwUnregistered('Call register with a handle before sending messages');
-          }
-          throw new JunctionError('INVALID_ARGUMENT', 'recipients must be an array of 1..64 handles or sessionKeys', 400);
-        }
-        const specs = targetSpecs.map((spec) => requireString(spec, 'recipient', { min: 1, max: 200 }));
-        const byKey = new Map();
-        for (const s of specs) {
-          const row = this.db.prepare('SELECT * FROM sessions WHERE handle = ? OR session_key = ?').get(s, s);
-          if (!isRegisteredSender) {
-            const isOpenIntake = Boolean(
-              row
-              && row.handle
-              && row.status !== 'deregistered'
-              && row.allow_unregistered_senders === 1
-              && this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, row.session_key)
-            );
-            if (!isOpenIntake) {
-              throwUnregistered(
-                'Call register with a handle before sending messages (or send only to recipients registered with allowUnregisteredSenders: true)'
-              );
+        if (isTeamSpace && (targetSpecs === undefined || (Array.isArray(targetSpecs) && targetSpecs.length === 0))) {
+          resolvedTargets = [];
+          recipientKeys = [];
+        } else {
+          if (!Array.isArray(targetSpecs) || targetSpecs.length < 1 || targetSpecs.length > 64) {
+            if (!isRegisteredSender) {
+              throwUnregistered('Call register with a handle before sending messages');
             }
-            byKey.set(row.session_key, row);
-          } else {
-            const isActiveSpaceMember = Boolean(
-              row
-              && row.status !== 'deregistered'
-              && this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, row.session_key)
-            );
-            if (isActiveSpaceMember) {
-              byKey.set(row.session_key, row);
-            } else if (
-              parent
-              && s === parent.sender_session_key
-              && parent.sender_session_key !== 'system'
-              && (parentSenderMeta?.registered === false || Boolean(parent.sender_route_meta_json))
-            ) {
-              const parsedKey = parseSessionKey(parent.sender_session_key);
-              requireThat(parsedKey, `Recipient "${s}" is not registered`, 'NOT_FOUND', 404);
-              const ephemeralMeta = parent.sender_route_meta_json
-                ? extractRouteMeta(parseJsonObject(parent.sender_route_meta_json))
-                : (row
-                    ? extractRouteMeta(parseJsonObject(row.meta))
-                    : inferRouteMetaFromPlatform(parsedKey.vendor, parentSenderMeta?.platform));
-              if (initialRouteKind(parsedKey.vendor, ephemeralMeta) === 'pull-antigravity' && !ephemeralMeta.recordsDir) {
-                throw new JunctionError(
-                  'NOT_FOUND',
-                  `Cannot reply to unregistered Antigravity session "${s}" without captured route metadata`,
-                  404
+            throw new JunctionError('INVALID_ARGUMENT', 'recipients must be an array of 1..64 handles or sessionKeys', 400);
+          }
+          const specs = targetSpecs.map((spec) => requireString(spec, 'recipient', { min: 1, max: 200 }));
+          const byKey = new Map();
+          for (const s of specs) {
+            const row = this.db.prepare('SELECT * FROM sessions WHERE handle = ? OR session_key = ?').get(s, s);
+            if (!isRegisteredSender) {
+              const isOpenIntake = Boolean(
+                row
+                && row.handle
+                && row.status !== 'deregistered'
+                && row.allow_unregistered_senders === 1
+                && this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, row.session_key)
+              );
+              if (!isOpenIntake) {
+                throwUnregistered(
+                  'Call register with a handle before sending messages (or send only to recipients registered with allowUnregisteredSenders: true)'
                 );
               }
-              const ephemeralMetaJson = JSON.stringify(ephemeralMeta);
-              byKey.set(parent.sender_session_key, {
-                session_key: parent.sender_session_key,
-                handle: null,
-                vendor: parsedKey.vendor,
-                native_id: parsedKey.nativeId,
-                meta: ephemeralMetaJson,
-                ephemeralMetaJson,
-              });
+              byKey.set(row.session_key, row);
             } else {
-              requireThat(row, `Recipient "${s}" is not registered`, 'NOT_FOUND', 404);
-              requireThat(row.status !== 'deregistered', `Recipient "${s}" is deregistered`, 'NOT_FOUND', 404);
-              requireThat(
-                this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, row.session_key),
-                `Recipient "${row.handle || row.session_key}" is not a member of space "${spaceId}"`,
-                'FORBIDDEN',
-                403
+              const isActiveSpaceMember = Boolean(
+                row
+                && row.status !== 'deregistered'
+                && this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, row.session_key)
               );
+              if (isActiveSpaceMember) {
+                byKey.set(row.session_key, row);
+              } else if (
+                parent
+                && s === parent.sender_session_key
+                && parent.sender_session_key !== 'system'
+                && (parentSenderMeta?.registered === false || Boolean(parent.sender_route_meta_json))
+              ) {
+                const parsedKey = parseSessionKey(parent.sender_session_key);
+                requireThat(parsedKey, `Recipient "${s}" is not registered`, 'NOT_FOUND', 404);
+                const ephemeralMeta = parent.sender_route_meta_json
+                  ? extractRouteMeta(parseJsonObject(parent.sender_route_meta_json))
+                  : (row
+                      ? extractRouteMeta(parseJsonObject(row.meta))
+                      : inferRouteMetaFromPlatform(parsedKey.vendor, parentSenderMeta?.platform));
+                if (initialRouteKind(parsedKey.vendor, ephemeralMeta) === 'pull-antigravity' && !ephemeralMeta.recordsDir) {
+                  throw new JunctionError(
+                    'NOT_FOUND',
+                    `Cannot reply to unregistered Antigravity session "${s}" without captured route metadata`,
+                    404
+                  );
+                }
+                const ephemeralMetaJson = JSON.stringify(ephemeralMeta);
+                byKey.set(parent.sender_session_key, {
+                  session_key: parent.sender_session_key,
+                  handle: null,
+                  vendor: parsedKey.vendor,
+                  native_id: parsedKey.nativeId,
+                  meta: ephemeralMetaJson,
+                  ephemeralMetaJson,
+                });
+              } else {
+                requireThat(row, `Recipient "${s}" is not registered`, 'NOT_FOUND', 404);
+                requireThat(row.status !== 'deregistered', `Recipient "${s}" is deregistered`, 'NOT_FOUND', 404);
+                requireThat(
+                  this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, row.session_key),
+                  `Recipient "${row.handle || row.session_key}" is not a member of space "${spaceId}"`,
+                  'FORBIDDEN',
+                  403
+                );
+              }
             }
           }
+          resolvedTargets = [...byKey.values()].sort((a, b) => a.session_key.localeCompare(b.session_key));
+          recipientKeys = resolvedTargets.map((r) => r.session_key);
         }
-        resolvedTargets = [...byKey.values()].sort((a, b) => a.session_key.localeCompare(b.session_key));
-        recipientKeys = resolvedTargets.map((r) => r.session_key);
       }
 
       const prior = this.db.prepare('SELECT * FROM messages WHERE sender_session_key = ? AND client_key = ?')
@@ -2036,6 +2207,7 @@ export class JunctionStore {
           && (prior.reply_to ?? null) === (replyTo ?? null)
           && Boolean(prior.broadcast) === broadcast
           && Boolean(prior.wake) === wake
+          && (prior.delivery_mode || 'queue') === deliveryMode
           && recipientsMatch;
         requireThat(same, 'clientMessageId was already used with a different payload', 'CONFLICT', 409);
         return {
@@ -2066,20 +2238,27 @@ export class JunctionStore {
                 AND s.session_key != ?
               ORDER BY s.session_key
             `).all(spaceId, senderKey);
-        requireThat(
-          members.length > 0,
-          wake
-            ? `No other active registered agents in space "${spaceId}" to broadcast to`
-            : `No other active or dormant registered agents in space "${spaceId}" to broadcast to`,
-          'NOT_FOUND',
-          404
-        );
+        if (!isTeamSpace) {
+          requireThat(
+            members.length > 0,
+            wake
+              ? `No other active registered agents in space "${spaceId}" to broadcast to`
+              : `No other active or dormant registered agents in space "${spaceId}" to broadcast to`,
+            'NOT_FOUND',
+            404
+          );
+        }
         resolvedTargets = members;
         recipientKeys = resolvedTargets.map((r) => r.session_key);
       }
 
       const messageId = randomUUID();
       const now = new Date().toISOString();
+      let seq = null;
+      if (isTeamSpace) {
+        seq = spaceRow.next_seq || 1;
+        this.db.prepare('UPDATE spaces SET next_seq = ? WHERE id = ?').run(seq + 1, spaceId);
+      }
       const rawTitle = typeof rawVerifiedMeta.sessionTitle === 'string' && rawVerifiedMeta.sessionTitle.trim()
         ? rawVerifiedMeta.sessionTitle.replace(/\s+/g, ' ').trim().slice(0, 200)
         : null;
@@ -2108,24 +2287,37 @@ export class JunctionStore {
       const senderHandle = isRegisteredSender ? sender.handle : senderKey;
 
       this.db.prepare(`
-        INSERT INTO messages(id, sender_session_key, sender_handle, client_key, space, reply_to, broadcast, wake, text, recipients_json, sender_meta_json, sender_route_meta_json, created_at)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages(
+          id, sender_session_key, sender_handle, sender_kind, client_key, space, seq,
+          reply_to, broadcast, wake, delivery_mode, text, recipients_json,
+          sender_meta_json, sender_route_meta_json, created_at
+        )
+        VALUES(?, ?, ?, 'agent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        messageId, senderKey, senderHandle, clientKey, spaceId,
-        replyTo, broadcast ? 1 : 0, wake ? 1 : 0, text, JSON.stringify(recipientKeys),
+        messageId, senderKey, senderHandle, clientKey, spaceId, seq,
+        replyTo, broadcast ? 1 : 0, wake ? 1 : 0, deliveryMode, text, JSON.stringify(recipientKeys),
         senderMeta ? JSON.stringify(senderMeta) : null, senderRouteMetaJson, now
       );
 
       let queuedCount = 0;
+      let heldCount = 0;
       const warnings = [];
       for (const target of resolvedTargets) {
         const meta = parseJsonObject(target.meta);
         const deliveryId = randomUUID();
         const routeKind = initialRouteKind(target.vendor, meta);
-        const initialState = (!wake && !IO_CAPABLE_ROUTES.has(routeKind)) ? 'deferred' : 'queued';
-        if (initialState === 'queued') queuedCount += 1;
+        let initialState;
+        if (isSpacePaused) {
+          initialState = 'held';
+          heldCount += 1;
+        } else if (!wake && !IO_CAPABLE_ROUTES.has(routeKind)) {
+          initialState = 'deferred';
+        } else {
+          initialState = 'queued';
+          queuedCount += 1;
+        }
         const targetPlatform = target.platform || detectPlatform(target.vendor, meta);
-        if (wake && routeKind === 'pull-antigravity' && targetPlatform === 'Antigravity CLI') {
+        if (!isSpacePaused && wake && routeKind === 'pull-antigravity' && targetPlatform === 'Antigravity CLI') {
           warnings.push(
             `Recipient "${target.handle || target.session_key}" is registered as Antigravity CLI (pull-antigravity); idle wakes only deliver if a local agy relay is attached to that session.`
           );
@@ -2142,20 +2334,34 @@ export class JunctionStore {
         );
       }
 
+      if (isSpacePaused && heldCount > 0) {
+        const reasonNote = spaceRow.pause_reason ? ` (${spaceRow.pause_reason})` : '';
+        warnings.push(`Space "${spaceId}" is paused${reasonNote}; ${heldCount} delivery(s) are held and will be delivered when the team resumes.`);
+      }
+
       if (isRegisteredSender) {
         this.db.prepare('UPDATE sessions SET last_seen_at = ? WHERE session_key = ?').run(now, senderKey);
       }
 
+      const spaceEvent = isTeamSpace
+        ? { type: 'message', space: spaceId, message: this.#formatBoardMessageById(messageId) }
+        : null;
+
       return {
         receipt: {
           ...this.readReceipt(caller, { messageId }, { syncMeta: false }),
+          ...(isSpacePaused ? { spacePaused: true, heldCount } : {}),
           ...(warnings.length > 0 ? { warnings } : {}),
           replayed: false,
         },
         shouldNotifyDispatcher: queuedCount > 0,
+        spaceEvent,
       };
     });
 
+    if (result.spaceEvent) {
+      this.events.emit('space_event', result.spaceEvent);
+    }
     if (result.shouldNotifyDispatcher) {
       this.events.emit('change');
     }
@@ -2163,7 +2369,7 @@ export class JunctionStore {
   }
 
   readMessages(caller, args = {}) {
-    requirePlainObject(args, ['messageId', 'space', 'unreadOnly', 'limit', 'markAck']);
+    requirePlainObject(args, ['messageId', 'space', 'scope', 'afterSeq', 'beforeSeq', 'unreadOnly', 'limit', 'markAck']);
     this.syncCallerMeta(caller);
     const sessionKey = sessionKeyOf(caller.vendor, caller.nativeId);
     const rawSelf = this.db.prepare('SELECT * FROM sessions WHERE session_key = ?').get(sessionKey);
@@ -2174,6 +2380,103 @@ export class JunctionStore {
       requireThat(hasDeliveries, 'Call register first before reading messages', 'UNREGISTERED', 403);
     }
     const deregisteredHint = this.#buildDeregisteredHint(rawSelf);
+
+    const requestedScope = args.scope !== undefined
+      ? requireString(args.scope, 'scope', { min: 1, max: 20 })
+      : ((args.afterSeq !== undefined || args.beforeSeq !== undefined) ? 'space' : 'inbox');
+    requireThat(requestedScope === 'inbox' || requestedScope === 'space', 'scope must be "inbox" or "space"');
+
+    if (requestedScope === 'space') {
+      requireThat(args.messageId === undefined, 'messageId cannot be combined with scope:"space"');
+      requireThat(args.space !== undefined, 'space is required when reading space history');
+      requireThat(
+        !(args.afterSeq !== undefined && args.beforeSeq !== undefined),
+        'Provide at most one of afterSeq or beforeSeq'
+      );
+      const spaceId = requireSlug(args.space, 'space');
+      const spaceRow = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
+      requireThat(spaceRow, `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
+      const isMember = Boolean(
+        rawSelf
+        && rawSelf.status !== 'deregistered'
+        && this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey)
+      );
+      if (!isMember && spaceRow.is_private === 1) {
+        throw new JunctionError('NOT_FOUND', `Space "${spaceId}" does not exist`, 404);
+      }
+      requireThat(isMember, `You must be a member of space "${spaceId}" to read its history`, 'FORBIDDEN', 403);
+      const limit = requireInt(args.limit, 30, 1, 100, 'limit');
+      const afterSeq = args.afterSeq !== undefined ? requireInt(args.afterSeq, 0, 0, Number.MAX_SAFE_INTEGER, 'afterSeq') : undefined;
+      const beforeSeq = args.beforeSeq !== undefined ? requireInt(args.beforeSeq, 1, 1, Number.MAX_SAFE_INTEGER, 'beforeSeq') : undefined;
+      const markAck = requireOptionalBoolean(args.markAck, false, 'markAck');
+
+      const { messages: spaceMsgs, hasMore } = this.#fetchSpaceMessages(spaceId, { afterSeq, beforeSeq, limit });
+      const msgIds = spaceMsgs.map((m) => m.messageId);
+      const myDeliveries = new Map();
+      if (msgIds.length > 0) {
+        const placeholders = msgIds.map(() => '?').join(',');
+        const delRows = this.db.prepare(
+          `SELECT id, message_id, state, read_at, acked_at FROM deliveries WHERE recipient_session_key = ? AND message_id IN (${placeholders})`
+        ).all(sessionKey, ...msgIds);
+        for (const d of delRows) myDeliveries.set(d.message_id, d);
+
+        const toTouch = delRows.filter((d) => !d.read_at || (markAck && d.state !== 'acknowledged'));
+        if (toTouch.length > 0) {
+          const now = new Date().toISOString();
+          let ackedAny = false;
+          this.transaction(() => {
+            for (const d of toTouch) {
+              if (markAck && d.state !== 'acknowledged') {
+                this.db.prepare(`
+                  UPDATE deliveries
+                  SET state = 'acknowledged', read_at = COALESCE(read_at, ?), acked_at = ?, updated_at = ?,
+                      lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL
+                  WHERE id = ?
+                `).run(now, now, now, d.id);
+                d.state = 'acknowledged';
+                d.read_at = d.read_at || now;
+                d.acked_at = now;
+                ackedAny = true;
+              } else if (!d.read_at) {
+                this.db.prepare('UPDATE deliveries SET read_at = COALESCE(read_at, ?) WHERE id = ?')
+                  .run(now, d.id);
+                d.read_at = now;
+              }
+            }
+          });
+          if (ackedAny) this.events.emit('change');
+        }
+      }
+
+      return {
+        ...(deregisteredHint ? { deregisteredHint } : {}),
+        scope: 'space',
+        space: spaceId,
+        paused: Boolean(spaceRow.paused),
+        ...(spaceRow.pause_reason ? { pauseReason: spaceRow.pause_reason } : {}),
+        hasMore,
+        messages: spaceMsgs.map((m) => {
+          const mine = myDeliveries.get(m.messageId);
+          return {
+            messageId: m.messageId,
+            seq: m.seq,
+            space: m.space,
+            sender: m.sender,
+            senderKind: m.senderKind,
+            ...(m.senderDisplayName ? { senderDisplayName: m.senderDisplayName } : {}),
+            replyTo: m.replyTo,
+            replyToSeq: m.replyToSeq,
+            delivery: m.delivery,
+            broadcast: m.broadcast,
+            wake: m.wake,
+            recipients: m.recipients,
+            text: m.text,
+            createdAt: m.createdAt,
+            ...(mine ? { deliveryId: mine.id, state: mine.state, readAt: mine.read_at ?? null, ackedAt: mine.acked_at ?? null } : {}),
+          };
+        }),
+      };
+    }
 
     const limit = requireInt(args.limit, 20, 1, 50, 'limit');
     const unreadOnly = requireOptionalBoolean(args.unreadOnly, args.messageId === undefined, 'unreadOnly');
@@ -2329,14 +2632,21 @@ export class JunctionStore {
     const deregisteredHint = this.#buildDeregisteredHint(rawSelf);
 
     const senderMeta = message.sender_meta_json ? parseJsonObject(message.sender_meta_json) : null;
+    const replyToSeq = message.reply_to
+      ? (this.db.prepare('SELECT seq FROM messages WHERE id = ? AND space = ?').get(message.reply_to, message.space)?.seq ?? null)
+      : null;
 
     return {
       ...(deregisteredHint ? { deregisteredHint } : {}),
       messageId: message.id,
       space: message.space,
+      ...(typeof message.seq === 'number' ? { seq: message.seq } : {}),
       sender: message.sender_handle,
+      ...(message.sender_kind && message.sender_kind !== 'agent' ? { senderKind: message.sender_kind } : {}),
       ...(senderMeta ? { senderMeta } : {}),
       replyTo: message.reply_to,
+      ...(typeof replyToSeq === 'number' ? { replyToSeq } : {}),
+      ...(message.delivery_mode && message.delivery_mode !== 'queue' ? { delivery: message.delivery_mode } : {}),
       broadcast: Boolean(message.broadcast),
       wake: message.wake !== 0,
       createdAt: message.created_at,
@@ -2837,6 +3147,863 @@ export class JunctionStore {
     return changed || rerouted > 0;
   }
 
+  // --- Team Board & Outside-Comms Loopback APIs ---
+
+  #formatSafeDelivery(d) {
+    let wakeDisposition = null;
+    if (d.evidence) {
+      try {
+        const parsed = JSON.parse(d.evidence);
+        if (typeof parsed?.wakeDisposition === 'string' && parsed.wakeDisposition) {
+          wakeDisposition = parsed.wakeDisposition;
+        }
+      } catch { /* ignore */ }
+    }
+    return {
+      deliveryId: d.id,
+      recipient: d.recipient_handle,
+      recipientSessionKey: d.recipient_session_key,
+      vendor: d.vendor,
+      routeKind: d.route_kind,
+      wake: d.wake !== 0,
+      deferred: Boolean(d.state === 'deferred' || (d.wake === 0 && d.state === 'delivered')),
+      state: d.state,
+      attempt: d.attempt,
+      ...(wakeDisposition ? { wakeDisposition } : {}),
+      queuedAt: d.created_at,
+      sentAt: d.sent_at ?? null,
+      deliveredAt: d.delivered_at ?? null,
+      readAt: d.read_at ?? null,
+      ackedAt: d.acked_at ?? null,
+      updatedAt: d.updated_at,
+    };
+  }
+
+  #formatBoardMessageRow(m, deliveries) {
+    const senderMeta = m.sender_meta_json ? parseJsonObject(m.sender_meta_json) : null;
+    const senderDisplayName = typeof senderMeta?.displayName === 'string' && senderMeta.displayName
+      ? senderMeta.displayName
+      : (m.sender_display_name || null);
+    const recipients = deliveries.map((d) => d.recipient_handle);
+    return {
+      messageId: m.id,
+      seq: m.seq ?? null,
+      space: m.space,
+      sender: m.sender_handle,
+      senderSessionKey: m.sender_session_key,
+      senderKind: m.sender_kind || 'agent',
+      ...(senderDisplayName ? { senderDisplayName } : {}),
+      replyTo: m.reply_to ?? null,
+      replyToSeq: m.reply_to_seq ?? null,
+      delivery: m.delivery_mode || 'queue',
+      broadcast: Boolean(m.broadcast),
+      wake: m.wake !== 0,
+      recipients,
+      text: m.text,
+      createdAt: m.created_at,
+      deliveries: deliveries.map((d) => this.#formatSafeDelivery(d)),
+    };
+  }
+
+  #formatBoardMessageById(messageId) {
+    const m = this.db.prepare(`
+      SELECT m.*, p.seq AS reply_to_seq, s.display_name AS sender_display_name
+      FROM messages m
+      LEFT JOIN messages p ON p.id = m.reply_to AND p.space = m.space
+      LEFT JOIN sessions s ON s.session_key = m.sender_session_key
+      WHERE m.id = ?
+    `).get(messageId);
+    if (!m) return null;
+    const deliveries = this.db.prepare(
+      'SELECT * FROM deliveries WHERE message_id = ? ORDER BY recipient_handle ASC, id ASC'
+    ).all(messageId);
+    return this.#formatBoardMessageRow(m, deliveries);
+  }
+
+  #fetchSpaceMessages(spaceId, { afterSeq, beforeSeq, limit } = {}) {
+    const queryLimit = limit + 1;
+    let rows;
+    let reverse = false;
+    if (afterSeq !== undefined) {
+      rows = this.db.prepare(`
+        SELECT m.*, p.seq AS reply_to_seq, s.display_name AS sender_display_name
+        FROM messages m
+        LEFT JOIN messages p ON p.id = m.reply_to AND p.space = m.space
+        LEFT JOIN sessions s ON s.session_key = m.sender_session_key
+        WHERE m.space = ? AND m.seq IS NOT NULL AND m.seq > ?
+        ORDER BY m.seq ASC
+        LIMIT ?
+      `).all(spaceId, afterSeq, queryLimit);
+    } else if (beforeSeq !== undefined) {
+      rows = this.db.prepare(`
+        SELECT m.*, p.seq AS reply_to_seq, s.display_name AS sender_display_name
+        FROM messages m
+        LEFT JOIN messages p ON p.id = m.reply_to AND p.space = m.space
+        LEFT JOIN sessions s ON s.session_key = m.sender_session_key
+        WHERE m.space = ? AND m.seq IS NOT NULL AND m.seq < ?
+        ORDER BY m.seq DESC
+        LIMIT ?
+      `).all(spaceId, beforeSeq, queryLimit);
+      reverse = true;
+    } else {
+      rows = this.db.prepare(`
+        SELECT m.*, p.seq AS reply_to_seq, s.display_name AS sender_display_name
+        FROM messages m
+        LEFT JOIN messages p ON p.id = m.reply_to AND p.space = m.space
+        LEFT JOIN sessions s ON s.session_key = m.sender_session_key
+        WHERE m.space = ? AND m.seq IS NOT NULL
+        ORDER BY m.seq DESC
+        LIMIT ?
+      `).all(spaceId, queryLimit);
+      reverse = true;
+    }
+
+    const hasMore = rows.length > limit;
+    if (hasMore) rows = rows.slice(0, limit);
+    if (reverse) rows.reverse();
+
+    const deliveriesByMsg = new Map();
+    if (rows.length > 0) {
+      const ids = rows.map((r) => r.id);
+      const placeholders = ids.map(() => '?').join(',');
+      const delRows = this.db.prepare(
+        `SELECT * FROM deliveries WHERE message_id IN (${placeholders}) ORDER BY recipient_handle ASC, id ASC`
+      ).all(...ids);
+      for (const d of delRows) {
+        if (!deliveriesByMsg.has(d.message_id)) deliveriesByMsg.set(d.message_id, []);
+        deliveriesByMsg.get(d.message_id).push(d);
+      }
+    }
+
+    return {
+      messages: rows.map((r) => this.#formatBoardMessageRow(r, deliveriesByMsg.get(r.id) || [])),
+      hasMore,
+    };
+  }
+
+  /**
+   * Create or update an IO-managed team space and atomically reconcile its member list.
+   */
+  syncSpaceMembers(rawSpaceId, args = {}) {
+    const spaceId = requireSlug(rawSpaceId, 'space');
+    requireThat(spaceId !== DEFAULT_SPACE, `Cannot convert default space "${DEFAULT_SPACE}" into an IO-managed team space`);
+    requirePlainObject(args, ['name', 'teamRunId', 'isPrivate', 'defaultWake', 'members']);
+
+    const name = args.name !== undefined ? requireString(args.name, 'name', { min: 1, max: 120 }) : spaceId;
+    const teamRunId = args.teamRunId !== undefined
+      ? requireString(args.teamRunId, 'teamRunId', { min: 1, max: 128 }).trim()
+      : null;
+    const isPrivate = args.isPrivate !== undefined ? requireOptionalBoolean(args.isPrivate, false, 'isPrivate') : null;
+    const defaultWake = args.defaultWake !== undefined ? requireOptionalBoolean(args.defaultWake, true, 'defaultWake') : null;
+    requireThat(
+      Array.isArray(args.members) && args.members.length <= 100,
+      'members must be an array of at most 100 member identifiers'
+    );
+
+    const normalizedSpecs = args.members.map((item) => {
+      if (typeof item === 'string') {
+        const cleaned = requireString(item, 'member', { min: 1, max: 260 }).trim();
+        return { raw: cleaned };
+      }
+      const obj = requirePlainObject(item, ['ioChatId', 'sessionKey', 'handle']);
+      const ioChatId = obj.ioChatId !== undefined ? requireString(obj.ioChatId, 'member.ioChatId', { min: 1, max: 128 }).trim() : null;
+      const sessionKey = obj.sessionKey !== undefined ? requireString(obj.sessionKey, 'member.sessionKey', { min: 1, max: 260 }).trim() : null;
+      const handle = obj.handle !== undefined ? requireSlug(obj.handle, 'member.handle') : null;
+      requireThat(Boolean(ioChatId || sessionKey || handle), 'Each member object must specify ioChatId, sessionKey, or handle');
+      return { ioChatId, sessionKey, handle };
+    });
+
+    return this.transaction(() => {
+      const now = new Date().toISOString();
+      const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
+      const nextName = args.name !== undefined ? name : (existing?.name || spaceId);
+      const nextTeamRunId = args.teamRunId !== undefined ? teamRunId : (existing?.team_run_id ?? null);
+      const nextIsPrivate = isPrivate !== null ? (isPrivate ? 1 : 0) : (existing?.is_private ?? 0);
+      const nextDefaultWake = defaultWake !== null ? (defaultWake ? 1 : 0) : (existing?.default_wake ?? 1);
+
+      if (existing) {
+        this.db.prepare(`
+          UPDATE spaces
+          SET name = ?, kind = 'team', managed_by = 'io', team_run_id = ?, is_private = ?, default_wake = ?
+          WHERE id = ?
+        `).run(nextName, nextTeamRunId, nextIsPrivate, nextDefaultWake, spaceId);
+      } else {
+        this.db.prepare(`
+          INSERT INTO spaces(id, name, kind, managed_by, team_run_id, is_private, default_wake, next_seq, paused, created_by, created_at)
+          VALUES(?, ?, 'team', 'io', ?, ?, ?, 1, 0, 'io', ?)
+        `).run(spaceId, nextName, nextTeamRunId, nextIsPrivate, nextDefaultWake, now);
+      }
+
+      const resolvedKeys = [];
+      const resolvedSet = new Set();
+      const unresolved = [];
+
+      const findSessionForSpec = (spec) => {
+        if (spec.sessionKey) {
+          return this.db.prepare(
+            "SELECT session_key FROM sessions WHERE session_key = ? AND handle IS NOT NULL AND status != 'deregistered'"
+          ).get(spec.sessionKey);
+        }
+        if (spec.ioChatId) {
+          return this.db.prepare(`
+            SELECT session_key FROM sessions
+            WHERE handle IS NOT NULL AND status != 'deregistered'
+              AND (
+                (json_extract(meta, '$.ioGateway') = 1 AND json_extract(meta, '$.ioChatId') = ?)
+                OR session_key = ?
+              )
+            ORDER BY CASE WHEN status = 'active' THEN 0 WHEN status = 'dormant' THEN 1 ELSE 2 END, last_seen_at DESC
+            LIMIT 1
+          `).get(spec.ioChatId, `io:${spec.ioChatId}`);
+        }
+        if (spec.handle) {
+          return this.db.prepare(
+            "SELECT session_key FROM sessions WHERE handle = ? AND status != 'deregistered'"
+          ).get(spec.handle);
+        }
+        // String shorthand: try session_key, handle, then ioChatId
+        const byKeyOrHandle = this.db.prepare(
+          "SELECT session_key FROM sessions WHERE (session_key = ? OR handle = ?) AND handle IS NOT NULL AND status != 'deregistered' LIMIT 1"
+        ).get(spec.raw, spec.raw);
+        if (byKeyOrHandle) return byKeyOrHandle;
+        return this.db.prepare(`
+          SELECT session_key FROM sessions
+          WHERE handle IS NOT NULL AND status != 'deregistered'
+            AND (
+              (json_extract(meta, '$.ioGateway') = 1 AND json_extract(meta, '$.ioChatId') = ?)
+              OR session_key = ?
+            )
+          ORDER BY CASE WHEN status = 'active' THEN 0 WHEN status = 'dormant' THEN 1 ELSE 2 END, last_seen_at DESC
+          LIMIT 1
+        `).get(spec.raw, `io:${spec.raw}`);
+      };
+
+      for (const spec of normalizedSpecs) {
+        const match = findSessionForSpec(spec);
+        if (!match) {
+          unresolved.push(spec.raw || spec.ioChatId || spec.sessionKey || spec.handle);
+          continue;
+        }
+        if (!resolvedSet.has(match.session_key)) {
+          resolvedSet.add(match.session_key);
+          resolvedKeys.push(match.session_key);
+        }
+      }
+
+      const prevMembers = new Set(
+        this.db.prepare('SELECT session_key FROM space_members WHERE space_id = ?')
+          .all(spaceId)
+          .map((r) => r.session_key)
+      );
+
+      let added = 0;
+      let removed = 0;
+      for (const key of resolvedKeys) {
+        if (!prevMembers.has(key)) {
+          this.db.prepare('INSERT OR IGNORE INTO space_members(space_id, session_key, joined_at) VALUES(?, ?, ?)')
+            .run(spaceId, key, now);
+          added += 1;
+        }
+      }
+      for (const oldKey of prevMembers) {
+        if (!resolvedSet.has(oldKey)) {
+          this.db.prepare('DELETE FROM space_members WHERE space_id = ? AND session_key = ?')
+            .run(spaceId, oldKey);
+          removed += 1;
+        }
+      }
+
+      const updatedSpace = this.db.prepare(`
+        SELECT s.*, COUNT(m.session_key) AS member_count
+        FROM spaces s
+        LEFT JOIN space_members m ON m.space_id = s.id
+        WHERE s.id = ?
+        GROUP BY s.id
+      `).get(spaceId);
+
+      return {
+        space: this.#formatSpaceRow(updatedSpace, { includeTeamMeta: true }),
+        added,
+        removed,
+        memberCount: resolvedKeys.length,
+        members: resolvedKeys,
+        unresolved,
+      };
+    });
+  }
+
+  /**
+   * Pause or resume a team space. Resuming atomically transitions held deliveries
+   * back to 'queued' and notifies PushDispatcher so they deliver in ascending seq order.
+   */
+  setSpaceState(rawSpaceId, args = {}) {
+    const spaceId = requireSlug(rawSpaceId, 'space');
+    requireThat(spaceId !== DEFAULT_SPACE, `Cannot pause default space "${DEFAULT_SPACE}"`);
+    requirePlainObject(args, ['paused', 'reason', 'releaseSessionKeys']);
+    requireThat(typeof args.paused === 'boolean', 'paused must be a boolean');
+    const paused = args.paused;
+    let reason = null;
+    if (args.reason !== undefined && args.reason !== null) {
+      reason = requireString(args.reason, 'reason', { min: 0, max: 300 }).trim() || null;
+    }
+    const releaseSessionKeys = [];
+    if (args.releaseSessionKeys !== undefined) {
+      requireThat(
+        Array.isArray(args.releaseSessionKeys) && args.releaseSessionKeys.length <= 100,
+        'releaseSessionKeys must be an array of at most 100 sessionKeys'
+      );
+      for (const rawKey of args.releaseSessionKeys) {
+        const keyStr = requireString(rawKey, 'releaseSessionKey', { min: 1, max: 260 });
+        const parsed = parseSessionKey(keyStr);
+        requireThat(parsed, `Invalid sessionKey: ${keyStr}`);
+        releaseSessionKeys.push(sessionKeyOf(parsed.vendor, parsed.nativeId));
+      }
+    }
+
+    const result = this.transaction(() => {
+      const now = new Date().toISOString();
+      const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
+      requireThat(existing, `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
+
+      this.db.prepare('UPDATE spaces SET paused = ?, pause_reason = ? WHERE id = ?')
+        .run(paused ? 1 : 0, paused ? reason : null, spaceId);
+
+      let releasedDeliveries = 0;
+      if (!paused) {
+        releasedDeliveries += this.db.prepare(`
+          UPDATE deliveries
+          SET state = 'queued', retry_at = 0, updated_at = ?
+          WHERE state = 'held'
+            AND message_id IN (SELECT id FROM messages WHERE space = ?)
+        `).run(now, spaceId).changes;
+
+        if (releaseSessionKeys.length > 0) {
+          const placeholders = releaseSessionKeys.map(() => '?').join(',');
+          releasedDeliveries += this.db.prepare(`
+            UPDATE deliveries
+            SET state = 'queued', retry_at = 0, updated_at = ?
+            WHERE state = 'held'
+              AND recipient_session_key IN (${placeholders})
+          `).run(now, ...releaseSessionKeys).changes;
+        }
+      }
+
+      return {
+        space: spaceId,
+        paused,
+        reason: paused ? reason : null,
+        releasedDeliveries,
+      };
+    });
+
+    this.events.emit('space_event', {
+      type: 'space_state',
+      space: spaceId,
+      paused: result.paused,
+      reason: result.reason,
+      releasedDeliveries: result.releasedDeliveries,
+    });
+    if (result.releasedDeliveries > 0) {
+      this.events.emit('change');
+    }
+    return result;
+  }
+
+  /**
+   * Loopback human-sender posting (e.g. Kevin posting from IO's Team Board UI)
+   * into an IO-managed team space.
+   */
+  postSpaceMessage(rawSpaceId, args = {}) {
+    const spaceId = requireSlug(rawSpaceId, 'space');
+    requirePlainObject(args, [
+      'sender', 'text', 'recipients', 'broadcast', 'replyTo', 'replyToSeq',
+      'delivery', 'wake', 'clientMessageId',
+    ]);
+    const senderObj = requirePlainObject(args.sender, ['kind', 'handle', 'displayName']);
+    requireThat(senderObj.kind === 'human', 'sender.kind must be "human"');
+    const senderHandle = requireSlug(senderObj.handle, 'sender.handle');
+    const senderDisplayName = senderObj.displayName !== undefined
+      ? requireString(senderObj.displayName, 'sender.displayName', { min: 1, max: 120 })
+      : null;
+    const senderKey = `human:${senderHandle}`;
+
+    const text = requireUtf8String(args.text, 'text', { minBytes: 1, maxBytes: MAX_MESSAGE_BYTES });
+    const broadcast = requireOptionalBoolean(args.broadcast, false, 'broadcast');
+    const requestedWake = args.wake !== undefined ? requireOptionalBoolean(args.wake, true, 'wake') : null;
+    const deliveryMode = args.delivery !== undefined
+      ? requireString(args.delivery, 'delivery', { min: 1, max: 20 })
+      : 'queue';
+    requireThat(DELIVERY_MODES.has(deliveryMode), 'delivery must be "queue" or "steer"');
+    const clientKey = args.clientMessageId !== undefined
+      ? requireString(args.clientMessageId, 'clientMessageId', { min: 1, max: 200 })
+      : randomUUID();
+    requireThat(
+      !(args.replyTo !== undefined && args.replyTo !== null && args.replyToSeq !== undefined && args.replyToSeq !== null),
+      'Provide at most one of replyTo or replyToSeq'
+    );
+    if (broadcast) {
+      requireThat(args.recipients === undefined, 'broadcast cannot be combined with explicit recipients');
+    }
+
+    const result = this.transaction(() => {
+      const spaceRow = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
+      requireThat(spaceRow, `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
+      requireThat(spaceRow.kind === 'team', `Space "${spaceId}" is not a team space`);
+      const isSpacePaused = spaceRow.paused === 1;
+      const wake = requestedWake !== null ? requestedWake : Boolean(spaceRow.default_wake);
+
+      let replyTo = null;
+      let replyToSeq = null;
+      if (args.replyTo !== undefined && args.replyTo !== null) {
+        const rid = requireString(args.replyTo, 'replyTo', { min: 1, max: 200 });
+        const parent = this.db.prepare('SELECT id, space, seq FROM messages WHERE id = ?').get(rid);
+        requireThat(parent, `Parent message "${rid}" not found`, 'NOT_FOUND', 404);
+        requireThat(parent.space === spaceId, `replyTo belongs to space "${parent.space}", not "${spaceId}"`);
+        replyTo = parent.id;
+        replyToSeq = parent.seq ?? null;
+      } else if (args.replyToSeq !== undefined && args.replyToSeq !== null) {
+        const rseq = requireInt(args.replyToSeq, 1, 1, Number.MAX_SAFE_INTEGER, 'replyToSeq');
+        const parent = this.db.prepare('SELECT id, seq FROM messages WHERE space = ? AND seq = ?').get(spaceId, rseq);
+        requireThat(parent, `Parent message #${rseq} not found in space "${spaceId}"`, 'NOT_FOUND', 404);
+        replyTo = parent.id;
+        replyToSeq = parent.seq;
+      }
+
+      let resolvedTargets = [];
+      let recipientKeys = [];
+      if (!broadcast) {
+        const rawRecipients = args.recipients === undefined ? [] : args.recipients;
+        requireThat(
+          Array.isArray(rawRecipients) && rawRecipients.length <= 64,
+          'recipients must be an array of 0..64 handles or sessionKeys'
+        );
+        const byKey = new Map();
+        for (const specRaw of rawRecipients) {
+          const spec = requireString(specRaw, 'recipient', { min: 1, max: 200 });
+          const row = this.db.prepare('SELECT * FROM sessions WHERE handle = ? OR session_key = ?').get(spec, spec);
+          requireThat(row, `Recipient "${spec}" is not registered`, 'NOT_FOUND', 404);
+          requireThat(row.status !== 'deregistered', `Recipient "${spec}" is deregistered`, 'NOT_FOUND', 404);
+          requireThat(
+            this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, row.session_key),
+            `Recipient "${row.handle || row.session_key}" is not a member of space "${spaceId}"`,
+            'FORBIDDEN',
+            403
+          );
+          byKey.set(row.session_key, row);
+        }
+        resolvedTargets = [...byKey.values()].sort((a, b) => a.session_key.localeCompare(b.session_key));
+        recipientKeys = resolvedTargets.map((r) => r.session_key);
+      }
+
+      const prior = this.db.prepare('SELECT * FROM messages WHERE sender_session_key = ? AND client_key = ?')
+        .get(senderKey, clientKey);
+      if (prior) {
+        const recipientsMatch = broadcast || prior.recipients_json === JSON.stringify(recipientKeys);
+        const same = prior.text === text
+          && prior.space === spaceId
+          && (prior.reply_to ?? null) === (replyTo ?? null)
+          && Boolean(prior.broadcast) === broadcast
+          && Boolean(prior.wake) === wake
+          && (prior.delivery_mode || 'queue') === deliveryMode
+          && recipientsMatch;
+        requireThat(same, 'clientMessageId was already used with a different payload', 'CONFLICT', 409);
+        return {
+          response: {
+            ...this.#formatBoardMessageById(prior.id),
+            replayed: true,
+          },
+          shouldNotifyDispatcher: false,
+          spaceEvent: null,
+        };
+      }
+
+      if (broadcast) {
+        resolvedTargets = wake
+          ? this.db.prepare(`
+              SELECT s.* FROM sessions s
+              JOIN space_members m ON m.session_key = s.session_key
+              WHERE m.space_id = ? AND s.handle IS NOT NULL AND s.status = 'active'
+              ORDER BY s.session_key
+            `).all(spaceId)
+          : this.db.prepare(`
+              SELECT s.* FROM sessions s
+              JOIN space_members m ON m.session_key = s.session_key
+              WHERE m.space_id = ? AND s.handle IS NOT NULL AND s.status IN ('active', 'dormant')
+              ORDER BY s.session_key
+            `).all(spaceId);
+        recipientKeys = resolvedTargets.map((r) => r.session_key);
+      }
+
+      const messageId = randomUUID();
+      const now = new Date().toISOString();
+      const seq = spaceRow.next_seq || 1;
+      this.db.prepare('UPDATE spaces SET next_seq = ? WHERE id = ?').run(seq + 1, spaceId);
+
+      const senderMetaJson = senderDisplayName ? JSON.stringify({ displayName: senderDisplayName }) : null;
+      this.db.prepare(`
+        INSERT INTO messages(
+          id, sender_session_key, sender_handle, sender_kind, client_key, space, seq,
+          reply_to, broadcast, wake, delivery_mode, text, recipients_json,
+          sender_meta_json, sender_route_meta_json, created_at
+        )
+        VALUES(?, ?, ?, 'human', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+      `).run(
+        messageId, senderKey, senderHandle, clientKey, spaceId, seq,
+        replyTo, broadcast ? 1 : 0, wake ? 1 : 0, deliveryMode, text,
+        JSON.stringify(recipientKeys), senderMetaJson, now
+      );
+
+      let queuedCount = 0;
+      let heldCount = 0;
+      for (const target of resolvedTargets) {
+        const meta = parseJsonObject(target.meta);
+        const deliveryId = randomUUID();
+        const routeKind = initialRouteKind(target.vendor, meta);
+        let initialState;
+        if (isSpacePaused) {
+          initialState = 'held';
+          heldCount += 1;
+        } else if (!wake && !IO_CAPABLE_ROUTES.has(routeKind)) {
+          initialState = 'deferred';
+        } else {
+          initialState = 'queued';
+          queuedCount += 1;
+        }
+        this.db.prepare(`
+          INSERT INTO deliveries(
+            id, message_id, recipient_session_key, recipient_handle, vendor, native_id,
+            route_kind, recipient_meta_json, wake, state, attempt, retry_at, created_at, updated_at
+          ) VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, 0, ?, ?)
+        `).run(
+          deliveryId, messageId, target.session_key, target.handle || target.session_key,
+          target.vendor, target.native_id, routeKind,
+          wake ? 1 : 0, initialState, now, now
+        );
+      }
+
+      const formatted = this.#formatBoardMessageById(messageId);
+      return {
+        response: {
+          ...formatted,
+          ...(isSpacePaused ? { spacePaused: true, heldCount } : {}),
+          replayed: false,
+        },
+        shouldNotifyDispatcher: queuedCount > 0,
+        spaceEvent: { type: 'message', space: spaceId, message: formatted },
+      };
+    });
+
+    if (result.spaceEvent) {
+      this.events.emit('space_event', result.spaceEvent);
+    }
+    if (result.shouldNotifyDispatcher) {
+      this.events.emit('change');
+    }
+    return result.response;
+  }
+
+  /**
+   * Read paginated numbered messages in a team space for IO's Board UI.
+   */
+  getSpaceMessages(rawSpaceId, args = {}) {
+    const spaceId = requireSlug(rawSpaceId, 'space');
+    requirePlainObject(args, ['afterSeq', 'beforeSeq', 'limit']);
+    requireThat(
+      !(args.afterSeq !== undefined && args.beforeSeq !== undefined),
+      'Provide at most one of afterSeq or beforeSeq'
+    );
+    const afterSeq = args.afterSeq !== undefined
+      ? requireInt(args.afterSeq, 0, 0, Number.MAX_SAFE_INTEGER, 'afterSeq')
+      : undefined;
+    const beforeSeq = args.beforeSeq !== undefined
+      ? requireInt(args.beforeSeq, 1, 1, Number.MAX_SAFE_INTEGER, 'beforeSeq')
+      : undefined;
+    const limit = requireInt(args.limit, 50, 1, 100, 'limit');
+
+    const spaceRow = this.db.prepare(`
+      SELECT s.*, COUNT(m.session_key) AS member_count
+      FROM spaces s
+      LEFT JOIN space_members m ON m.space_id = s.id
+      WHERE s.id = ?
+      GROUP BY s.id
+    `).get(spaceId);
+    requireThat(spaceRow, `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
+
+    const { messages, hasMore } = this.#fetchSpaceMessages(spaceId, { afterSeq, beforeSeq, limit });
+    return {
+      space: this.#formatSpaceRow(spaceRow, { includeTeamMeta: true }),
+      messages,
+      hasMore,
+    };
+  }
+
+  /**
+   * Idempotent zero-wake historical Board post import (preserves exact seq,
+   * createdAt, sender, text, and replyToSeq linkage; creates zero deliveries).
+   */
+  importSpaceMessages(rawSpaceId, args = {}) {
+    const spaceId = requireSlug(rawSpaceId, 'space');
+    requirePlainObject(args, ['teamRunId', 'messages']);
+    const teamRunId = requireString(args.teamRunId, 'teamRunId', { min: 1, max: 128 }).trim();
+    requireThat(teamRunId.length > 0, 'teamRunId must be a non-empty string');
+    requireThat(
+      Array.isArray(args.messages) && args.messages.length >= 1 && args.messages.length <= MAX_IMPORT_BATCH,
+      `messages must contain 1..${MAX_IMPORT_BATCH} items`
+    );
+
+    const seenSeqs = new Set();
+    const items = args.messages.map((raw) => {
+      const item = requirePlainObject(raw, [
+        'seq', 'createdAt', 'senderHandle', 'senderKind', 'senderDisplayName', 'text', 'replyToSeq', 'delivery',
+      ]);
+      const seq = requireInt(item.seq, 1, 1, Number.MAX_SAFE_INTEGER, 'message.seq');
+      requireThat(!seenSeqs.has(seq), `Duplicate seq ${seq} in import batch`);
+      seenSeqs.add(seq);
+      const createdAt = requireString(item.createdAt, 'message.createdAt', { min: 1, max: 64 });
+      requireThat(Number.isFinite(Date.parse(createdAt)), `Invalid ISO timestamp: ${createdAt}`);
+      const senderHandle = requireString(item.senderHandle, 'message.senderHandle', { min: 1, max: 120 }).trim();
+      const senderKind = item.senderKind !== undefined
+        ? requireString(item.senderKind, 'message.senderKind', { min: 1, max: 20 })
+        : 'agent';
+      requireThat(SENDER_KINDS.has(senderKind), 'message.senderKind must be "agent", "human", or "system"');
+      const senderDisplayName = item.senderDisplayName !== undefined && item.senderDisplayName !== null
+        ? requireString(item.senderDisplayName, 'message.senderDisplayName', { min: 1, max: 120 })
+        : null;
+      const text = requireUtf8String(item.text, 'message.text', { minBytes: 1, maxBytes: MAX_MESSAGE_BYTES });
+      const replyToSeq = item.replyToSeq !== undefined && item.replyToSeq !== null
+        ? requireInt(item.replyToSeq, 1, 1, Number.MAX_SAFE_INTEGER, 'message.replyToSeq')
+        : null;
+      const deliveryMode = item.delivery !== undefined
+        ? requireString(item.delivery, 'message.delivery', { min: 1, max: 20 })
+        : 'queue';
+      requireThat(DELIVERY_MODES.has(deliveryMode), 'message.delivery must be "queue" or "steer"');
+      return { seq, createdAt, senderHandle, senderKind, senderDisplayName, text, replyToSeq, deliveryMode };
+    });
+
+    items.sort((a, b) => a.seq - b.seq);
+
+    return this.transaction(() => {
+      const spaceRow = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
+      requireThat(spaceRow, `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
+      requireThat(spaceRow.kind === 'team', `Space "${spaceId}" is not a team space`);
+
+      let imported = 0;
+      let skipped = 0;
+      let maxSeq = (spaceRow.next_seq || 1) - 1;
+
+      for (const item of items) {
+        const clientKey = `board-import:${teamRunId}:${item.seq}`;
+        const existingAtSeq = this.db.prepare(
+          'SELECT id, client_key FROM messages WHERE space = ? AND seq = ?'
+        ).get(spaceId, item.seq);
+        if (existingAtSeq) {
+          if (existingAtSeq.client_key === clientKey) {
+            skipped += 1;
+            if (item.seq > maxSeq) maxSeq = item.seq;
+            continue;
+          }
+          throw new JunctionError(
+            'CONFLICT',
+            `Space "${spaceId}" already has a non-matching message at seq #${item.seq}`,
+            409
+          );
+        }
+
+        let replyTo = null;
+        if (item.replyToSeq !== null) {
+          const parent = this.db.prepare('SELECT id FROM messages WHERE space = ? AND seq = ?')
+            .get(spaceId, item.replyToSeq);
+          replyTo = parent?.id ?? null;
+        }
+
+        const senderSessionKey = item.senderKind === 'human'
+          ? `human:${item.senderHandle}`
+          : (item.senderKind === 'system' ? 'system' : `import:${item.senderHandle}`);
+        const senderMetaJson = item.senderDisplayName
+          ? JSON.stringify({ displayName: item.senderDisplayName, imported: true })
+          : JSON.stringify({ imported: true });
+
+        this.db.prepare(`
+          INSERT INTO messages(
+            id, sender_session_key, sender_handle, sender_kind, client_key, space, seq,
+            reply_to, broadcast, wake, delivery_mode, text, recipients_json,
+            sender_meta_json, sender_route_meta_json, created_at
+          )
+          VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, '[]', ?, NULL, ?)
+        `).run(
+          randomUUID(), senderSessionKey, item.senderHandle, item.senderKind, clientKey, spaceId, item.seq,
+          replyTo, item.deliveryMode, item.text, senderMetaJson, item.createdAt
+        );
+        imported += 1;
+        if (item.seq > maxSeq) maxSeq = item.seq;
+      }
+
+      const nextSeq = Math.max(spaceRow.next_seq || 1, maxSeq + 1);
+      if (nextSeq !== spaceRow.next_seq) {
+        this.db.prepare('UPDATE spaces SET next_seq = ? WHERE id = ?').run(nextSeq, spaceId);
+      }
+
+      return { space: spaceId, imported, skipped, nextSeq };
+    });
+  }
+
+  /**
+   * Member-filtered read-only message query for IO's team outside-comms view
+   * (TASK-1786.02). Requires at least one member filter and strictly excludes
+   * private spaces unless explicitly allowlisted in includePrivateSpaces.
+   */
+  queryMessages(args = {}) {
+    requirePlainObject(args, [
+      'handles', 'sessionKeys', 'ioChatIds', 'excludeSpaces', 'includeSpaces',
+      'includePrivateSpaces', 'since', 'until', 'limit',
+    ]);
+    const handles = [];
+    if (args.handles !== undefined) {
+      requireThat(Array.isArray(args.handles) && args.handles.length <= 100, 'handles must be an array of at most 100 handles');
+      for (const h of args.handles) handles.push(requireSlug(h, 'handle'));
+    }
+    const sessionKeys = [];
+    if (args.sessionKeys !== undefined) {
+      requireThat(Array.isArray(args.sessionKeys) && args.sessionKeys.length <= 100, 'sessionKeys must be an array of at most 100 sessionKeys');
+      for (const sk of args.sessionKeys) {
+        const s = requireString(sk, 'sessionKey', { min: 1, max: 260 });
+        const parsed = parseSessionKey(s);
+        requireThat(parsed, `Invalid sessionKey: ${s}`);
+        sessionKeys.push(sessionKeyOf(parsed.vendor, parsed.nativeId));
+      }
+    }
+    const ioChatIds = [];
+    if (args.ioChatIds !== undefined) {
+      requireThat(Array.isArray(args.ioChatIds) && args.ioChatIds.length <= 100, 'ioChatIds must be an array of at most 100 chat IDs');
+      for (const id of args.ioChatIds) ioChatIds.push(requireString(id, 'ioChatId', { min: 1, max: 128 }).trim());
+    }
+    const totalFilters = handles.length + sessionKeys.length + ioChatIds.length;
+    requireThat(
+      totalFilters >= 1 && totalFilters <= 100,
+      'Provide 1..100 member filters across handles, sessionKeys, and/or ioChatIds'
+    );
+
+    const parseSpaceList = (raw, label) => {
+      if (raw === undefined) return [];
+      requireThat(Array.isArray(raw) && raw.length <= 50, `${label} must be an array of at most 50 spaces`);
+      return [...new Set(raw.map((s) => requireSlug(s, label)))];
+    };
+    const excludeSpaces = parseSpaceList(args.excludeSpaces, 'excludeSpaces');
+    const includeSpaces = parseSpaceList(args.includeSpaces, 'includeSpaces');
+    const includePrivateSpaces = parseSpaceList(args.includePrivateSpaces, 'includePrivateSpaces');
+
+    let since = null;
+    if (args.since !== undefined) {
+      since = requireString(args.since, 'since', { min: 1, max: 64 });
+      requireThat(Number.isFinite(Date.parse(since)), `Invalid since timestamp: ${since}`);
+    }
+    let until = null;
+    if (args.until !== undefined) {
+      until = requireString(args.until, 'until', { min: 1, max: 64 });
+      requireThat(Number.isFinite(Date.parse(until)), `Invalid until timestamp: ${until}`);
+    }
+    const limit = requireInt(args.limit, 50, 1, 100, 'limit');
+
+    // Expand ioChatIds to all historical & current session_keys (and handles) belonging to those IO chats.
+    const keySet = new Set(sessionKeys);
+    const handleSet = new Set(handles);
+    if (ioChatIds.length > 0) {
+      const ph = ioChatIds.map(() => '?').join(',');
+      const ioKeys = ioChatIds.map((id) => `io:${id}`);
+      const ioPh = ioKeys.map(() => '?').join(',');
+      const resolved = this.db.prepare(`
+        SELECT session_key, handle FROM sessions
+        WHERE session_key IN (${ioPh})
+           OR (json_extract(meta, '$.ioGateway') = 1 AND json_extract(meta, '$.ioChatId') IN (${ph}))
+      `).all(...ioKeys, ...ioChatIds);
+      for (const r of resolved) {
+        keySet.add(r.session_key);
+        if (r.handle) handleSet.add(r.handle);
+      }
+      for (const k of ioKeys) keySet.add(k);
+    }
+
+    const finalKeys = [...keySet];
+    const finalHandles = [...handleSet];
+    const memberClauses = [];
+    const params = [];
+    if (finalKeys.length > 0) {
+      const ph = finalKeys.map(() => '?').join(',');
+      memberClauses.push(`m.sender_session_key IN (${ph})`);
+      params.push(...finalKeys);
+      memberClauses.push(`EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.recipient_session_key IN (${ph}))`);
+      params.push(...finalKeys);
+    }
+    if (finalHandles.length > 0) {
+      const ph = finalHandles.map(() => '?').join(',');
+      memberClauses.push(`m.sender_handle IN (${ph})`);
+      params.push(...finalHandles);
+      memberClauses.push(`EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.recipient_handle IN (${ph}))`);
+      params.push(...finalHandles);
+    }
+
+    const where = [`(${memberClauses.join(' OR ')})`];
+    if (includePrivateSpaces.length > 0) {
+      const ph = includePrivateSpaces.map(() => '?').join(',');
+      where.push(`(sp.is_private = 0 OR m.space IN (${ph}))`);
+      params.push(...includePrivateSpaces);
+    } else {
+      where.push('sp.is_private = 0');
+    }
+    if (includeSpaces.length > 0) {
+      const ph = includeSpaces.map(() => '?').join(',');
+      where.push(`m.space IN (${ph})`);
+      params.push(...includeSpaces);
+    }
+    if (excludeSpaces.length > 0) {
+      const ph = excludeSpaces.map(() => '?').join(',');
+      where.push(`m.space NOT IN (${ph})`);
+      params.push(...excludeSpaces);
+    }
+    if (since) {
+      where.push('m.created_at >= ?');
+      params.push(since);
+    }
+    if (until) {
+      where.push('m.created_at <= ?');
+      params.push(until);
+    }
+
+    params.push(limit + 1);
+    let rows = this.db.prepare(`
+      SELECT m.*, p.seq AS reply_to_seq, s.display_name AS sender_display_name
+      FROM messages m
+      JOIN spaces sp ON sp.id = m.space
+      LEFT JOIN messages p ON p.id = m.reply_to AND p.space = m.space
+      LEFT JOIN sessions s ON s.session_key = m.sender_session_key
+      WHERE ${where.join(' AND ')}
+      ORDER BY m.created_at DESC, m.id DESC
+      LIMIT ?
+    `).all(...params);
+
+    const hasMore = rows.length > limit;
+    if (hasMore) rows = rows.slice(0, limit);
+    rows.reverse();
+
+    const deliveriesByMsg = new Map();
+    if (rows.length > 0) {
+      const ids = rows.map((r) => r.id);
+      const ph = ids.map(() => '?').join(',');
+      const delRows = this.db.prepare(
+        `SELECT * FROM deliveries WHERE message_id IN (${ph}) ORDER BY recipient_handle ASC, id ASC`
+      ).all(...ids);
+      for (const d of delRows) {
+        if (!deliveriesByMsg.has(d.message_id)) deliveriesByMsg.set(d.message_id, []);
+        deliveriesByMsg.get(d.message_id).push(d);
+      }
+    }
+
+    return {
+      messages: rows.map((r) => this.#formatBoardMessageRow(r, deliveriesByMsg.get(r.id) || [])),
+      hasMore,
+    };
+  }
+
   // --- Server-push & pull-worker delivery lease API ---
 
   #formatEnvelope(row, meta) {
@@ -2857,6 +4024,7 @@ export class JunctionStore {
       messageId: row.message_id,
       senderHandle: row.sender_handle,
       senderSessionKey: row.sender_session_key,
+      senderKind: row.sender_kind || 'agent',
       ...(senderMeta ? { senderMeta } : {}),
       recipientHandle: row.recipient_handle,
       recipientSessionKey: row.recipient_session_key,
@@ -2864,7 +4032,12 @@ export class JunctionStore {
       nativeId: row.native_id,
       routeKind: row.route_kind,
       space: row.space,
+      spaceKind: row.space_kind || 'general',
+      teamRunId: row.team_run_id ?? null,
+      seq: row.seq ?? null,
       replyTo: row.reply_to,
+      replyToSeq: row.reply_to_seq ?? null,
+      deliveryMode: row.delivery_mode || 'queue',
       wake,
       attempt: row.attempt,
       state: row.state,
@@ -2950,13 +4123,18 @@ export class JunctionStore {
       const scanLimit = appDataDirFilter ? Math.min(200, Math.max(100, maxItems * 10)) : maxItems;
       params.push(scanLimit);
       const candidates = this.db.prepare(`
-        SELECT d.*, m.sender_handle, m.sender_session_key, m.sender_meta_json, m.space, m.reply_to, m.text,
+        SELECT d.*, m.sender_handle, m.sender_session_key, m.sender_kind, m.sender_meta_json,
+               m.space, m.seq, m.reply_to, m.delivery_mode, m.text,
+               sp.kind AS space_kind, sp.team_run_id AS team_run_id,
+               pm.seq AS reply_to_seq,
                COALESCE(NULLIF(d.recipient_meta_json, ''), s.meta, '{}') AS session_meta
         FROM deliveries d
         JOIN messages m ON m.id = d.message_id
+        JOIN spaces sp ON sp.id = m.space
+        LEFT JOIN messages pm ON pm.id = m.reply_to AND pm.space = m.space
         LEFT JOIN sessions s ON s.session_key = d.recipient_session_key
         WHERE ${clauses.join(' AND ')}
-        ORDER BY d.created_at ASC, d.id ASC
+        ORDER BY d.created_at ASC, COALESCE(m.seq, 0) ASC, d.id ASC
         LIMIT ?
       `).all(...params);
 
@@ -2996,7 +4174,7 @@ export class JunctionStore {
     incrementAttempt = false,
   }) {
     requireThat(
-      ['sent', 'delivered', 'queued', 'deferred', 'failed'].includes(outcome),
+      ['sent', 'delivered', 'queued', 'deferred', 'held', 'failed'].includes(outcome),
       `Invalid lease outcome: ${outcome}`
     );
     const boundedRetryMs = requireInt(retryAfterMs, 0, 0, 86_400_000, 'retryAfterMs');
@@ -3050,11 +4228,38 @@ export class JunctionStore {
         mergedEvidence, boundedError, nextSentAt ?? null, nextDeliveredAt ?? null, nowIso, deliveryId
       );
 
-      return { deliveryId, state: outcome, routeKind: nextRoute, attempt: nextAttempt };
+      const msgMeta = this.db.prepare(`
+        SELECT m.space, m.seq, sp.kind AS space_kind
+        FROM messages m
+        JOIN spaces sp ON sp.id = m.space
+        WHERE m.id = ?
+      `).get(row.message_id);
+
+      const deliverySpaceEvent = msgMeta?.space_kind === 'team'
+        ? {
+            type: 'delivery',
+            space: msgMeta.space,
+            seq: msgMeta.seq ?? null,
+            messageId: row.message_id,
+            deliveryId,
+            recipient: row.recipient_handle,
+            state: outcome,
+            ...(evidence?.wakeDisposition ? { wakeDisposition: evidence.wakeDisposition } : {}),
+            updatedAt: nowIso,
+          }
+        : null;
+
+      return {
+        result: { deliveryId, state: outcome, routeKind: nextRoute, attempt: nextAttempt },
+        deliverySpaceEvent,
+      };
     });
 
+    if (updated.deliverySpaceEvent) {
+      this.events.emit('space_event', updated.deliverySpaceEvent);
+    }
     this.events.emit('change');
-    return updated;
+    return updated.result ?? updated;
   }
 
   health() {

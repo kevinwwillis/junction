@@ -192,6 +192,7 @@ export async function sendIoGatewayNotify({
   title = '',
   sender = 'junction',
   wake = true,
+  meta = null,
   timeoutMs = 15_000,
 }) {
   const fallbackUrl = gatewayUrl || socketPath || '';
@@ -283,6 +284,7 @@ export async function sendIoGatewayNotify({
           input: boundedInput,
           ...(wake === false ? { wake: false } : {}),
           ...(boundedTitle ? { title: boundedTitle } : {}),
+          ...(meta && typeof meta === 'object' ? { meta } : {}),
         },
       }));
     };
@@ -390,6 +392,20 @@ export async function sendIoGatewayNotify({
         }
         return;
       }
+      const wakeDisposition = typeof msg.result?.wakeDisposition === 'string' && msg.result.wakeDisposition.trim()
+        ? msg.result.wakeDisposition.trim().slice(0, 64)
+        : null;
+      if (msg.result?.held === true) {
+        finish({
+          status: 'held',
+          reason: typeof msg.result.reason === 'string' && msg.result.reason.trim()
+            ? msg.result.reason.trim().slice(0, 300)
+            : 'Held by IO gateway',
+          wakeDisposition: wakeDisposition || 'held',
+          gatewayUrl: target.url,
+        });
+        return;
+      }
       if (wake === false) {
         if (msg.result?.deferred === true) {
           finish({
@@ -397,6 +413,7 @@ export async function sendIoGatewayNotify({
             deferred: true,
             inputSeq: typeof msg.result.inputSeq === 'number' ? msg.result.inputSeq : null,
             queuedCount: typeof msg.result.queuedCount === 'number' ? msg.result.queuedCount : null,
+            ...(wakeDisposition ? { wakeDisposition } : {}),
             gatewayUrl: target.url,
           });
         } else {
@@ -409,7 +426,13 @@ export async function sendIoGatewayNotify({
         return;
       }
       if (typeof msg.result?.inputSeq === 'number') {
-        finish({ status: 'delivered', deferred: false, inputSeq: msg.result.inputSeq, gatewayUrl: target.url });
+        finish({
+          status: 'delivered',
+          deferred: false,
+          inputSeq: msg.result.inputSeq,
+          ...(wakeDisposition ? { wakeDisposition } : {}),
+          gatewayUrl: target.url,
+        });
       } else {
         finish({
           status: 'error',

@@ -123,6 +123,25 @@ export class PushDispatcher {
     let lastUnsupportedReason = null;
     const wake = envelope.wake !== false;
     const byChatId = lane === null && envelope.routeKind === 'push-io-chat';
+    // Attach structured team metadata ONLY for kind='team' space deliveries so
+    // existing general/non-team notify.sock traffic remains 100% unchanged.
+    const teamMeta = envelope.spaceKind === 'team'
+      ? {
+          source: 'junction',
+          space: envelope.space,
+          spaceKind: 'team',
+          ...(envelope.teamRunId ? { teamRunId: envelope.teamRunId } : {}),
+          ...(typeof envelope.seq === 'number' ? { seq: envelope.seq } : {}),
+          ...(typeof envelope.replyToSeq === 'number' ? { replyToSeq: envelope.replyToSeq } : {}),
+          messageId: envelope.messageId,
+          senderHandle: envelope.senderHandle,
+          senderKind: envelope.senderKind || 'agent',
+          delivery: envelope.deliveryMode || 'queue',
+        }
+      : null;
+    const notifyTitle = envelope.spaceKind === 'team' && typeof envelope.seq === 'number'
+      ? `Team ${envelope.space} #${envelope.seq}: ${envelope.senderHandle}`
+      : `Junction: ${envelope.senderHandle} (${envelope.space})`;
     for (const gw of this.ioGateways) {
       if (!gw || (!gw.url && !gw.socketPath)) continue;
       const res = await this.ioNotify({
@@ -134,9 +153,23 @@ export class PushDispatcher {
           : { lane, nativeId: envelope.nativeId }),
         clientId: `junction:${envelope.deliveryId}`,
         input: envelope.wakeText,
-        title: `Junction: ${envelope.senderHandle} (${envelope.space})`,
+        title: notifyTitle,
         wake,
+        ...(teamMeta ? { meta: teamMeta } : {}),
       });
+      if (res.status === 'held') {
+        return {
+          outcome: 'held',
+          reason: res.reason || 'Held by IO gateway',
+          evidence: {
+            source: 'io-gateway',
+            gatewayUrl: res.gatewayUrl,
+            lane: byChatId ? 'io' : lane,
+            held: true,
+            wakeDisposition: res.wakeDisposition || 'held',
+          },
+        };
+      }
       if (res.status === 'delivered') {
         return {
           outcome: 'delivered',
@@ -147,6 +180,7 @@ export class PushDispatcher {
             inputSeq: res.inputSeq ?? null,
             ...(res.deferred ? { deferred: true } : {}),
             ...(typeof res.queuedCount === 'number' ? { queuedCount: res.queuedCount } : {}),
+            ...(res.wakeDisposition ? { wakeDisposition: res.wakeDisposition } : {}),
           },
         };
       }
@@ -188,6 +222,15 @@ export class PushDispatcher {
     });
   }
 
+  #holdDelivery(envelope, ioRes) {
+    this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+      outcome: 'held',
+      evidence: ioRes.evidence || null,
+      error: ioRes.reason || 'Held by IO gateway',
+      incrementAttempt: true,
+    });
+  }
+
   async #dispatchOne(envelope) {
     const nextAttempt = envelope.attempt + 1;
     const silent = envelope.wake === false;
@@ -196,6 +239,10 @@ export class PushDispatcher {
         const ioRes = this.ioGateways.length > 0
           ? await this.#tryIoGateways(null, envelope)
           : { outcome: 'not_found' };
+        if (ioRes.outcome === 'held') {
+          this.#holdDelivery(envelope, ioRes);
+          return;
+        }
         if (ioRes.outcome === 'delivered') {
           this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
             outcome: 'delivered',
@@ -226,6 +273,10 @@ export class PushDispatcher {
         const ioRes = this.ioGateways.length > 0
           ? await this.#tryIoGateways('codex', envelope)
           : { outcome: 'not_found' };
+        if (ioRes.outcome === 'held') {
+          this.#holdDelivery(envelope, ioRes);
+          return;
+        }
         if (ioRes.outcome === 'delivered') {
           this.store.updateSessionRouteMeta?.(envelope.recipientSessionKey, {
             platform: 'IO (Codex)',
@@ -296,6 +347,10 @@ export class PushDispatcher {
         const ioRes = this.ioGateways.length > 0
           ? await this.#tryIoGateways('antigravity', envelope)
           : { outcome: 'not_found' };
+        if (ioRes.outcome === 'held') {
+          this.#holdDelivery(envelope, ioRes);
+          return;
+        }
         if (ioRes.outcome === 'delivered') {
           this.store.updateSessionRouteMeta?.(envelope.recipientSessionKey, {
             platform: 'IO (Antigravity)',
@@ -332,6 +387,10 @@ export class PushDispatcher {
 
       if (envelope.routeKind === 'push-io-claude') {
         const ioRes = await this.#tryIoGateways('claude', envelope);
+        if (ioRes.outcome === 'held') {
+          this.#holdDelivery(envelope, ioRes);
+          return;
+        }
         if (ioRes.outcome === 'delivered') {
           this.store.updateSessionRouteMeta?.(envelope.recipientSessionKey, {
             platform: 'IO (Claude)',
@@ -367,6 +426,10 @@ export class PushDispatcher {
         const ioRes = this.ioGateways.length > 0
           ? await this.#tryIoGateways('claude', envelope)
           : { outcome: 'not_found' };
+        if (ioRes.outcome === 'held') {
+          this.#holdDelivery(envelope, ioRes);
+          return;
+        }
         if (ioRes.outcome === 'delivered') {
           this.store.updateSessionRouteMeta?.(envelope.recipientSessionKey, {
             platform: 'IO (Claude)',
@@ -402,6 +465,10 @@ export class PushDispatcher {
         const ioRes = this.ioGateways.length > 0
           ? await this.#tryIoGateways('opencode', envelope)
           : { outcome: 'not_found' };
+        if (ioRes.outcome === 'held') {
+          this.#holdDelivery(envelope, ioRes);
+          return;
+        }
         if (ioRes.outcome === 'delivered') {
           this.store.updateSessionRouteMeta?.(envelope.recipientSessionKey, {
             platform: 'IO (OpenCode)',

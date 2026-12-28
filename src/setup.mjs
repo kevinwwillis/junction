@@ -77,8 +77,8 @@ After=network.target
 Type=simple
 WorkingDirectory=${systemdEscapePath(rootDir)}
 ExecStart=${systemdQuoteArg(nodePath)} ${systemdQuoteArg(serverBin)}
-Restart=on-failure
-RestartSec=2
+Restart=always
+RestartSec=0.5
 Environment=NODE_ENV=production
 NoNewPrivileges=true
 UMask=0077

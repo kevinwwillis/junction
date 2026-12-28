@@ -1,11 +1,13 @@
 import { createServer } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { JunctionError, requirePlainObject, requireString, requireThat } from './errors.mjs';
+import { JunctionError, requirePlainObject, requireSlug, requireString, requireThat } from './errors.mjs';
 import { createJunctionMcpServer, envFromMcpHttpHeaders } from './mcp-server.mjs';
 import { lookupIoGatewaySession } from './io-gateway-client.mjs';
 
 export const MAX_BODY_BYTES = 256 * 1024; // 256 KiB transport cap (accommodates 64 KiB UTF-8 body + JSON framing)
+export const MAX_IMPORT_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB cap for loopback historical board import batches
+const MAX_SSE_CLIENTS = 32;
 
 export function sha256Hex(token) {
   return createHash('sha256').update(token).digest('hex');
@@ -17,14 +19,14 @@ function constantTimeEquals(a, b) {
   return timingSafeEqual(bufA, bufB);
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   const contentType = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
   requireThat(contentType === 'application/json', 'Expected Content-Type: application/json', 'INVALID_ARGUMENT', 415);
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    requireThat(total <= MAX_BODY_BYTES, `Request body exceeds ${MAX_BODY_BYTES} bytes`, 'PAYLOAD_TOO_LARGE', 413);
+    requireThat(total <= maxBytes, `Request body exceeds ${maxBytes} bytes`, 'PAYLOAD_TOO_LARGE', 413);
     chunks.push(chunk);
   }
   try {
@@ -32,6 +34,12 @@ async function readJsonBody(req) {
   } catch {
     throw new JunctionError('INVALID_ARGUMENT', 'Invalid JSON body', 400);
   }
+}
+
+function parseOptionalIntQueryParam(raw, name) {
+  if (raw === null) return undefined;
+  requireThat(/^\d+$/.test(raw), `${name} must be a non-negative integer`);
+  return Number.parseInt(raw, 10);
 }
 
 function sendJson(res, status, data, extraHeaders = null) {
@@ -166,7 +174,9 @@ export function createJunctionHttpServer(store, {
       }
     : null;
 
-  return createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, async (req, res) => {
+  const sseCleanups = new Set();
+
+  const server = createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, async (req, res) => {
     const started = performance.now();
     try {
       // Never accept cross-origin browser requests on loopback RPC
@@ -325,6 +335,165 @@ export function createJunctionHttpServer(store, {
         return sendJson(res, 200, result);
       }
 
+      if (req.method === 'POST' && path === '/api/messages/query') {
+        const body = requirePlainObject(await readJsonBody(req), [
+          'handles', 'sessionKeys', 'ioChatIds', 'excludeSpaces', 'includeSpaces',
+          'includePrivateSpaces', 'since', 'until', 'limit',
+        ]);
+        const result = store.queryMessages(body);
+        log({
+          event: 'messages.query',
+          count: result.messages.length,
+          hasMore: result.hasMore,
+          durationMs: Math.round(performance.now() - started),
+        });
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'GET' && path === '/api/events') {
+        requireThat(sseCleanups.size < MAX_SSE_CLIENTS, 'Too many concurrent SSE clients', 'SERVICE_UNAVAILABLE', 503);
+        const rawSpaceParams = url.searchParams.getAll('spaces');
+        let spaceFilter = null;
+        if (rawSpaceParams.length > 0) {
+          spaceFilter = new Set();
+          for (const param of rawSpaceParams) {
+            for (const part of param.split(',')) {
+              const trimmed = part.trim();
+              if (!trimmed) continue;
+              spaceFilter.add(requireSlug(trimmed, 'space'));
+            }
+          }
+          requireThat(spaceFilter.size > 0, 'spaces query parameter must contain at least one valid space ID');
+        }
+
+        req.setTimeout(0);
+        res.setTimeout(0);
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-store',
+          'connection': 'keep-alive',
+          'x-accel-buffering': 'no',
+        });
+        res.write(': connected\n\n');
+
+        let closed = false;
+        const onSpaceEvent = (ev) => {
+          if (closed || !ev || typeof ev !== 'object') return;
+          if (spaceFilter && !spaceFilter.has(ev.space)) return;
+          try {
+            res.write(`event: ${ev.type || 'update'}\ndata: ${JSON.stringify(ev)}\n\n`);
+          } catch {
+            cleanup();
+          }
+        };
+        const keepalive = setInterval(() => {
+          if (closed) return;
+          try { res.write(': keepalive\n\n'); } catch { cleanup(); }
+        }, 25_000);
+        keepalive.unref?.();
+
+        const cleanup = () => {
+          if (closed) return;
+          closed = true;
+          clearInterval(keepalive);
+          store.events.off('space_event', onSpaceEvent);
+          sseCleanups.delete(cleanup);
+          try { if (!res.writableEnded) res.end(); } catch { /* ignore */ }
+        };
+
+        sseCleanups.add(cleanup);
+        store.events.on('space_event', onSpaceEvent);
+        req.on('close', cleanup);
+        res.on('close', cleanup);
+        res.on('error', cleanup);
+        return;
+      }
+
+      const spaceMatch = /^\/api\/spaces\/([^/]+)\/(members|state|messages|import)$/.exec(path);
+      if (spaceMatch) {
+        let rawSpaceId;
+        try {
+          rawSpaceId = decodeURIComponent(spaceMatch[1]);
+        } catch {
+          throw new JunctionError('INVALID_ARGUMENT', 'Malformed space ID in URL', 400);
+        }
+        const subRoute = spaceMatch[2];
+
+        if (req.method === 'PUT' && subRoute === 'members') {
+          const body = requirePlainObject(await readJsonBody(req), [
+            'name', 'teamRunId', 'isPrivate', 'defaultWake', 'members',
+          ]);
+          const result = store.syncSpaceMembers(rawSpaceId, body);
+          log({
+            event: 'space.members.sync',
+            space: result.space.id,
+            added: result.added,
+            removed: result.removed,
+            memberCount: result.memberCount,
+            unresolved: result.unresolved.length,
+            durationMs: Math.round(performance.now() - started),
+          });
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'POST' && subRoute === 'state') {
+          const body = requirePlainObject(await readJsonBody(req), ['paused', 'reason', 'releaseSessionKeys']);
+          const result = store.setSpaceState(rawSpaceId, body);
+          log({
+            event: 'space.state',
+            space: result.space,
+            paused: result.paused,
+            releasedDeliveries: result.releasedDeliveries,
+            durationMs: Math.round(performance.now() - started),
+          });
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'POST' && subRoute === 'messages') {
+          const body = requirePlainObject(await readJsonBody(req), [
+            'sender', 'text', 'recipients', 'broadcast', 'replyTo', 'replyToSeq',
+            'delivery', 'wake', 'clientMessageId',
+          ]);
+          const result = store.postSpaceMessage(rawSpaceId, body);
+          log({
+            event: 'space.message.post',
+            space: result.space,
+            seq: result.seq,
+            senderKind: result.senderKind,
+            replayed: result.replayed,
+            durationMs: Math.round(performance.now() - started),
+          });
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'GET' && subRoute === 'messages') {
+          const afterSeq = parseOptionalIntQueryParam(url.searchParams.get('afterSeq'), 'afterSeq');
+          const beforeSeq = parseOptionalIntQueryParam(url.searchParams.get('beforeSeq'), 'beforeSeq');
+          const limit = parseOptionalIntQueryParam(url.searchParams.get('limit'), 'limit');
+          const args = {
+            ...(afterSeq !== undefined ? { afterSeq } : {}),
+            ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          };
+          const result = store.getSpaceMessages(rawSpaceId, args);
+          return sendJson(res, 200, result);
+        }
+
+        if (req.method === 'POST' && subRoute === 'import') {
+          const body = requirePlainObject(await readJsonBody(req, MAX_IMPORT_BODY_BYTES), ['teamRunId', 'messages']);
+          const result = store.importSpaceMessages(rawSpaceId, body);
+          log({
+            event: 'space.import',
+            space: result.space,
+            imported: result.imported,
+            skipped: result.skipped,
+            nextSeq: result.nextSeq,
+            durationMs: Math.round(performance.now() - started),
+          });
+          return sendJson(res, 200, result);
+        }
+      }
+
       if (req.method === 'GET' && path === '/api/feedback') {
         const status = url.searchParams.get('status') || null;
         const limitRaw = url.searchParams.get('limit');
@@ -396,4 +565,12 @@ export function createJunctionHttpServer(store, {
       return sendJson(res, status, { error: { code, message } });
     }
   });
+
+  server.on('close', () => {
+    for (const cleanup of [...sseCleanups]) {
+      cleanup();
+    }
+  });
+
+  return server;
 }

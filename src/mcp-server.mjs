@@ -95,25 +95,29 @@ export const JUNCTION_V2_TOOLS = [
     'send_message',
     'Send a message to one or more registered agents (by handle or sessionKey), reply to a message, or broadcast to agents in a space. Short messages (<1,500 chars) wake the recipient with the full text inline; longer messages (up to 64 KB) send a doorbell with a preview. Set wake: false (or send to a space with defaultWake: false) to queue silently without waking idle sessions or interrupting active turns (deferred until the recipient\'s next turn on IO, or parked in Junction inbox for read_messages on non-IO runtimes; explicit wake: true overrides a silent space default). Unregistered callers may send direct messages (and replyTo replies from them) in space "general" only to recipients registered with allowUnregisteredSenders: true; those managers can replyTo to wake the unregistered sender natively without registering them.',
     {
-      recipients: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 64, description: 'Recipient handles or sessionKeys (can reach both active and dormant agents). Omit when using broadcast: true or replying to the original sender.' },
+      recipients: { type: 'array', items: { type: 'string' }, minItems: 0, maxItems: 64, description: 'Recipient handles or sessionKeys (can reach both active and dormant agents). Omit when using broadcast: true or replying to the original sender. On IO-managed team spaces, recipients may be [] (or omitted) to post a numbered team note without waking anyone.' },
       text: { type: 'string', minLength: 1, maxLength: 65536, description: 'Message text (up to 64 KB).' },
       space: { type: 'string', description: 'Target space ID (defaults to "general", or inferred from replyTo).' },
       replyTo: { type: 'string', description: 'Optional messageId being replied to.' },
       broadcast: { type: 'boolean', description: 'Send to all other active registered members in the space (when wake is false, also queues silently for dormant members; skips offline/deregistered agents).' },
       wake: { type: 'boolean', description: 'Whether to wake idle recipients (defaults to the target space\'s defaultWake, which is true unless configured false). Set false for silent/no-wake delivery; set true to override a silent space default for urgent messages.' },
+      delivery: { type: 'string', enum: ['queue', 'steer'], description: 'Optional delivery mode for active turns on IO team spaces ("queue" default, or "steer" for urgent mid-turn steering).' },
       clientMessageId: { type: 'string', description: 'Optional idempotency key for safe retries.' },
     },
     ['text']
   ),
   toolDef(
     'read_messages',
-    'Read messages addressed to this session (unread inbox by default, or a specific messageId).',
+    'Read messages addressed to this session (unread inbox by default, or a specific messageId), or read shared numbered history in a team space you belong to (pass space + scope:"space" or afterSeq/beforeSeq).',
     {
       messageId: { type: 'string', description: 'Fetch a specific message addressed to this session.' },
-      space: { type: 'string', description: 'Filter inbox by space ID.' },
-      unreadOnly: { type: 'boolean', description: 'Only return unacknowledged messages (default true unless messageId is set).' },
-      limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max messages to return (default 20).' },
-      markAck: { type: 'boolean', description: 'If true, acknowledge returned messages in the same call.' },
+      space: { type: 'string', description: 'Filter inbox by space ID, or target space for scope:"space" numbered history.' },
+      scope: { type: 'string', enum: ['inbox', 'space'], description: 'Read mode: "inbox" (default, messages addressed to you) or "space" (full shared numbered history for a team space you belong to).' },
+      afterSeq: { type: 'integer', minimum: 0, description: 'Return numbered space messages with seq > afterSeq (implies scope:"space"; requires space).' },
+      beforeSeq: { type: 'integer', minimum: 1, description: 'Return numbered space messages with seq < beforeSeq (implies scope:"space"; requires space).' },
+      unreadOnly: { type: 'boolean', description: 'Only return unacknowledged messages in inbox mode (default true unless messageId is set).' },
+      limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Max messages to return (default 20 in inbox mode, 30 in space mode; max 50 inbox / 100 space).' },
+      markAck: { type: 'boolean', description: 'If true, acknowledge returned messages addressed to you in the same call.' },
     }
   ),
   toolDef(
