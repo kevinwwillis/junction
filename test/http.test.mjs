@@ -590,6 +590,20 @@ describe('Junction v2 HTTP server', () => {
     assert.equal(pExisting.agent.descriptionUpdatedAt, r1.agent.descriptionUpdatedAt);
     assert.ok(pExisting.agent.tags.includes('extra-tag'));
 
+    // Re-provisioning a materialized session with explicit vendor: 'io' must NOT downgrade it back to io:<chatId>
+    const pExplicitIoRes = await provision({
+      ioChatId: 'chat-seat-perf',
+      vendor: 'io',
+      nativeId: 'chat-seat-perf',
+      handle: 'io-perf',
+      description: 'Must not downgrade.',
+    });
+    assert.equal(pExplicitIoRes.status, 200);
+    const pExplicitIo = await pExplicitIoRes.json();
+    assert.equal(pExplicitIo.rebound, false);
+    assert.equal(pExplicitIo.sessionKey, `claude-code:${seatClaude.nativeId}`);
+    assert.equal(pExplicitIo.agent.routeKind, 'push-io-claude');
+
     // GET /api/agents exposes all scheduled-check fields
     const agentsBody = await (await fetch(`${baseUrl}/api/agents?query=io-perf`, { headers: authHeaders })).json();
     const listedSeat = agentsBody.agents.find((a) => a.handle === 'io-perf');
@@ -632,21 +646,51 @@ describe('Junction v2 HTTP server', () => {
     assert.equal(mat.agent.meta.teamRunId, 'run-sttc');
     assert.equal(mat.agent.meta.workerId, 'worker-ras');
 
-    // 5. Deprovision guard mismatch is a no-op; matching deprovision releases handle and cancels pending deliveries
+    // 4b. Materializing an unopened seat onto a concrete session that already owns a DIFFERENT handle must return 409 CONFLICT without split-brain ioChatId
+    const otherOwner = { vendor: 'codex', nativeId: '33333333-3333-4333-8333-333333333333', meta: { ioGateway: true } };
+    await rpc('register', otherOwner, { handle: 'existing-other', description: 'Already owns this codex session.' });
+    await provision({
+      ioChatId: 'chat-split-test',
+      handle: 'seat-split-a',
+      description: 'Unopened seat A.',
+    });
+    const splitConflictRes = await provision({
+      ioChatId: 'chat-split-test',
+      vendor: 'codex',
+      nativeId: otherOwner.nativeId,
+    });
+    assert.equal(splitConflictRes.status, 409);
+    assert.equal(store.getSessionByHandle('seat-split-a').sessionKey, 'io:chat-split-test');
+    assert.equal(store.getSessionByHandle('existing-other').meta.ioChatId, undefined);
+
+    // 5. Deprovision guard mismatch reports guardMismatch: true / alreadyDeprovisioned: false;
+    // matching deprovision releases handle and cancels queued, deferred, AND in-flight leased deliveries
     const msgBeforeLeave = await (await rpc('send_message', peer, {
       recipients: ['io-perf'],
       text: 'Pending before seat leaves',
     })).json();
+    // Lease one of the queued deliveries to verify in-flight leased delivery cancellation
+    const leasedBatch = await (await fetch(`${baseUrl}/api/deliveries/claim`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ routeKinds: ['push-io-claude'], owner: 'test-worker', limit: 1 }),
+    })).json();
+    assert.equal(leasedBatch.deliveries.length, 1);
+
     const wrongGuardRes = await deprovision({ ioChatId: 'chat-seat-perf', teamRunId: 'wrong-team' });
     assert.equal(wrongGuardRes.status, 200);
-    assert.equal((await wrongGuardRes.json()).deprovisioned, false);
+    const wrongGuard = await wrongGuardRes.json();
+    assert.equal(wrongGuard.deprovisioned, false);
+    assert.equal(wrongGuard.alreadyDeprovisioned, false);
+    assert.equal(wrongGuard.guardMismatch, true);
 
     const depRes = await deprovision({ ioChatId: 'chat-seat-perf', teamRunId: 'run-io-team', reason: 'left-team' });
     assert.equal(depRes.status, 200);
     const dep = await depRes.json();
     assert.equal(dep.deprovisioned, true);
+    assert.equal(dep.guardMismatch, false);
     assert.equal(dep.count, 1);
-    assert.equal(dep.cancelledDeliveries, 2); // both queued messages for io-perf cancelled
+    assert.equal(dep.cancelledDeliveries, 2); // leased + queued deliveries both cancelled
     assert.equal(dep.sessions[0].releasedHandle, 'io-perf');
     assert.equal(store.getSessionByHandle('io-perf'), null);
     const cancelledReceipt = await (await rpc('read_receipt', peer, { messageId: msgBeforeLeave.messageId })).json();
@@ -657,6 +701,15 @@ describe('Junction v2 HTTP server', () => {
     const depAgain = await (await deprovision({ ioChatId: 'chat-seat-perf' })).json();
     assert.equal(depAgain.deprovisioned, false);
     assert.equal(depAgain.alreadyDeprovisioned, true);
+    assert.equal(depAgain.guardMismatch, false);
+
+    // Invalid meta.teamRunId type is rejected 400
+    assert.equal((await provision({
+      ioChatId: 'chat-bad-meta',
+      handle: 'bad-meta-seat',
+      description: 'Bad meta test.',
+      meta: { teamRunId: 12345 },
+    })).status, 400);
 
     // 6. Auth & Origin guards on provision/deprovision
     assert.equal((await fetch(`${baseUrl}/api/sessions/provision`, {

@@ -957,12 +957,12 @@ export class JunctionStore {
     const hasNativeId = args.nativeId !== undefined;
     requireThat(hasVendor === hasNativeId, 'vendor and nativeId must be provided together or both omitted');
 
-    const hasConcreteVendor = hasVendor && hasNativeId;
-    const vendor = hasConcreteVendor ? requireString(args.vendor, 'vendor', { min: 1, max: 40 }) : 'io';
-    const nativeId = hasConcreteVendor ? requireString(args.nativeId, 'nativeId', { min: 1, max: 200 }) : ioChatId;
+    const vendor = hasVendor ? requireString(args.vendor, 'vendor', { min: 1, max: 40 }) : 'io';
+    const nativeId = hasNativeId ? requireString(args.nativeId, 'nativeId', { min: 1, max: 200 }) : ioChatId;
     if (vendor === 'io') {
       requireThat(nativeId === ioChatId, 'nativeId must match ioChatId when vendor is "io"');
     }
+    const hasConcreteVendor = hasVendor && hasNativeId && vendor !== 'io';
     const targetSessionKey = sessionKeyOf(vendor, nativeId);
 
     const requestedHandle = args.handle !== undefined ? requireSlug(args.handle, 'handle') : null;
@@ -977,14 +977,19 @@ export class JunctionStore {
     const requestedOpenIntake = args.allowUnregisteredSenders !== undefined
       ? requireOptionalBoolean(args.allowUnregisteredSenders, false, 'allowUnregisteredSenders')
       : null;
-    const teamRunId = args.teamRunId !== undefined
-      ? requireString(args.teamRunId, 'teamRunId', { min: 1, max: 128 }).trim()
-      : null;
-    const workerId = args.workerId !== undefined
-      ? requireString(args.workerId, 'workerId', { min: 1, max: 128 }).trim()
-      : null;
     const rawMeta = args.meta === undefined ? {} : requirePlainObject(args.meta);
     const routeMeta = extractRouteMeta(rawMeta);
+    const rawTeamRunId = args.teamRunId !== undefined ? args.teamRunId : routeMeta.teamRunId;
+    const rawWorkerId = args.workerId !== undefined ? args.workerId : routeMeta.workerId;
+    delete routeMeta.teamRunId;
+    delete routeMeta.workerId;
+    delete routeMeta.ioChatId;
+    const teamRunId = rawTeamRunId !== undefined
+      ? requireString(rawTeamRunId, 'teamRunId', { min: 1, max: 128 }).trim()
+      : null;
+    const workerId = rawWorkerId !== undefined
+      ? requireString(rawWorkerId, 'workerId', { min: 1, max: 128 }).trim()
+      : null;
     const requestedTitle = sanitizeSessionTitle(args.sessionTitle ?? rawMeta.sessionTitle);
 
     const extraSpaces = [];
@@ -998,26 +1003,24 @@ export class JunctionStore {
       const now = new Date().toISOString();
       const ioKey = `io:${ioChatId}`;
 
-      // Look up any existing non-deregistered registered session for this chat/session.
-      let existing = null;
-      if (hasConcreteVendor) {
-        const byTarget = this.db.prepare(
+      // Look up by ioChatId / io:<ioChatId> first so materializing onto a target
+      // concrete session that already owns a different handle triggers 409 CONFLICT
+      // instead of creating split-brain ioChatId ownership.
+      let existing = this.db.prepare(`
+        SELECT * FROM sessions
+        WHERE handle IS NOT NULL
+          AND status != 'deregistered'
+          AND (
+            (json_extract(meta, '$.ioGateway') = 1 AND json_extract(meta, '$.ioChatId') = ?)
+            OR session_key = ?
+          )
+        ORDER BY CASE WHEN status = 'active' THEN 0 WHEN status = 'dormant' THEN 1 ELSE 2 END, last_seen_at DESC
+        LIMIT 1
+      `).get(ioChatId, ioKey);
+      if (!existing && hasConcreteVendor) {
+        existing = this.db.prepare(
           "SELECT * FROM sessions WHERE session_key = ? AND handle IS NOT NULL AND status != 'deregistered'"
         ).get(targetSessionKey);
-        if (byTarget) existing = byTarget;
-      }
-      if (!existing) {
-        existing = this.db.prepare(`
-          SELECT * FROM sessions
-          WHERE handle IS NOT NULL
-            AND status != 'deregistered'
-            AND (
-              (json_extract(meta, '$.ioGateway') = 1 AND json_extract(meta, '$.ioChatId') = ?)
-              OR session_key = ?
-            )
-          ORDER BY CASE WHEN status = 'active' THEN 0 WHEN status = 'dormant' THEN 1 ELSE 2 END, last_seen_at DESC
-          LIMIT 1
-        `).get(ioChatId, ioKey);
       }
 
       if (existing) {
@@ -1260,20 +1263,23 @@ export class JunctionStore {
 
     const result = this.transaction(() => {
       const now = new Date().toISOString();
-      const where = ["status != 'deregistered'", 'handle IS NOT NULL'];
-      const params = [];
+      const baseWhere = ["status != 'deregistered'", 'handle IS NOT NULL'];
+      const baseParams = [];
       if (sessionKey) {
-        where.push('session_key = ?');
-        params.push(sessionKey);
+        baseWhere.push('session_key = ?');
+        baseParams.push(sessionKey);
       }
       if (handle) {
-        where.push('handle = ?');
-        params.push(handle);
+        baseWhere.push('handle = ?');
+        baseParams.push(handle);
       }
       if (ioChatId) {
-        where.push("(session_key = ? OR (json_extract(meta, '$.ioGateway') = 1 AND json_extract(meta, '$.ioChatId') = ?))");
-        params.push(`io:${ioChatId}`, ioChatId);
+        baseWhere.push("(session_key = ? OR (json_extract(meta, '$.ioGateway') = 1 AND json_extract(meta, '$.ioChatId') = ?))");
+        baseParams.push(`io:${ioChatId}`, ioChatId);
       }
+
+      const where = [...baseWhere];
+      const params = [...baseParams];
       if (teamRunId) {
         where.push("json_extract(meta, '$.teamRunId') = ?");
         params.push(teamRunId);
@@ -1288,9 +1294,14 @@ export class JunctionStore {
       ).all(...params);
 
       if (matches.length === 0) {
+        const hasGuard = Boolean(teamRunId || workerId);
+        const unguardedMatch = hasGuard
+          ? this.db.prepare(`SELECT 1 FROM sessions WHERE ${baseWhere.join(' AND ')} LIMIT 1`).get(...baseParams)
+          : null;
         return {
           deprovisioned: false,
-          alreadyDeprovisioned: true,
+          alreadyDeprovisioned: !unguardedMatch,
+          guardMismatch: Boolean(unguardedMatch),
           count: 0,
           cancelledDeliveries: 0,
           sessions: [],
@@ -1313,9 +1324,13 @@ export class JunctionStore {
           UPDATE deliveries
           SET state = 'failed',
               error = 'Recipient session deprovisioned',
+              lease_id = NULL,
+              lease_owner = NULL,
+              lease_expires_at = NULL,
+              lease_prev_state = NULL,
               updated_at = ?
           WHERE recipient_session_key = ?
-            AND state IN ('queued', 'deferred')
+            AND state IN ('queued', 'deferred', 'leased')
         `).run(now, row.session_key).changes;
         cancelledDeliveries += cancelled;
         sessions.push({
@@ -1328,6 +1343,7 @@ export class JunctionStore {
       return {
         deprovisioned: true,
         alreadyDeprovisioned: false,
+        guardMismatch: false,
         count: sessions.length,
         cancelledDeliveries,
         sessions,
