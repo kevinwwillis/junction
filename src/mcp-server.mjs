@@ -130,7 +130,7 @@ export const JUNCTION_V2_TOOLS = [
   ),
   toolDef(
     'read_receipt',
-    'Inspect per-recipient delivery states (queued, leased, sent, delivered, deferred, acknowledged, failed) and diagnostics for a message you sent or received.',
+    'Inspect per-recipient delivery states (queued, leased, sent, delivered, deferred, held, acknowledged, failed) and diagnostics for a message you sent or received.',
     {
       messageId: { type: 'string', description: 'Message ID to inspect.' },
     },

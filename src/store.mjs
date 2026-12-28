@@ -937,7 +937,7 @@ export class JunctionStore {
         ).get(d.message_id, toSessionKey);
         if (duplicate) continue;
 
-        if (d.state === 'delivered' || d.state === 'deferred') {
+        if (d.state === 'delivered' || d.state === 'deferred' || d.state === 'held') {
           this.db.prepare(`
             UPDATE deliveries
             SET recipient_session_key = ?, vendor = ?, native_id = ?, route_kind = ?,
@@ -1378,7 +1378,7 @@ export class JunctionStore {
               lease_prev_state = NULL,
               updated_at = ?
           WHERE recipient_session_key = ?
-            AND state IN ('queued', 'deferred', 'leased')
+            AND state IN ('queued', 'deferred', 'held', 'leased')
         `).run(now, row.session_key).changes;
         cancelledDeliveries += cancelled;
         sessions.push({
@@ -1559,6 +1559,26 @@ export class JunctionStore {
       }
 
       for (const spaceId of targetSpaces) {
+        if (spaceId !== DEFAULT_SPACE) {
+          const existingSpace = this.db.prepare('SELECT managed_by, is_private FROM spaces WHERE id = ?').get(spaceId);
+          if (existingSpace) {
+            const alreadyMember = Boolean(
+              this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey)
+            );
+            if (!alreadyMember) {
+              if (existingSpace.is_private === 1) {
+                throw new JunctionError('NOT_FOUND', `Space "${spaceId}" does not exist`, 404);
+              }
+              if (existingSpace.managed_by) {
+                throw new JunctionError(
+                  'FORBIDDEN',
+                  `Membership for space "${spaceId}" is managed automatically by ${existingSpace.managed_by}`,
+                  403
+                );
+              }
+            }
+          }
+        }
         this.db.prepare(
           'INSERT OR IGNORE INTO spaces(id, name, created_by, created_at) VALUES(?, ?, ?, ?)'
         ).run(spaceId, spaceId, sessionKey, now);
@@ -1573,9 +1593,10 @@ export class JunctionStore {
 
       if (displaced) {
         const unreadRows = this.db.prepare(`
-          SELECT d.id, d.message_id, d.wake, m.space AS message_space
+          SELECT d.id, d.message_id, d.wake, d.state, m.space AS message_space, sp.paused AS space_paused
           FROM deliveries d
           JOIN messages m ON m.id = d.message_id
+          JOIN spaces sp ON sp.id = m.space
           WHERE d.recipient_session_key = ?
             AND d.state != 'acknowledged'
             AND d.recipient_handle = ?
@@ -1600,7 +1621,9 @@ export class JunctionStore {
           this.db.prepare('DELETE FROM deliveries WHERE id = ?').run(oldDel.id);
           const freshDeliveryId = randomUUID();
           const delWake = oldDel.wake === 0 ? 0 : 1;
-          const delState = (delWake === 0 && !newRouteIoCapable) ? 'deferred' : 'queued';
+          const delState = (oldDel.state === 'held' || oldDel.space_paused === 1)
+            ? 'held'
+            : ((delWake === 0 && !newRouteIoCapable) ? 'deferred' : 'queued');
           this.db.prepare(`
             INSERT INTO deliveries(
               id, message_id, recipient_session_key, recipient_handle, vendor, native_id,
@@ -1724,18 +1747,18 @@ export class JunctionStore {
       return this.transaction(() => {
         const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
         if (existing) {
+          const isMember = Boolean(
+            this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey)
+          );
+          if (existing.is_private === 1 && !isMember) {
+            throw new JunctionError('FORBIDDEN', `Space "${spaceId}" cannot be created or joined`, 403);
+          }
           requireThat(
             !existing.managed_by,
             `Space "${spaceId}" is managed automatically by ${existing.managed_by}`,
             'FORBIDDEN',
             403
           );
-          if (existing.is_private === 1) {
-            const isMember = Boolean(
-              this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey)
-            );
-            requireThat(isMember, `Space "${spaceId}" is private`, 'FORBIDDEN', 403);
-          }
         } else {
           this.db.prepare('INSERT INTO spaces(id, name, default_wake, created_by, created_at) VALUES(?, ?, ?, ?, ?)')
             .run(spaceId, name, requestedDefaultWake ? 1 : 0, sessionKey, now);
@@ -1765,6 +1788,12 @@ export class JunctionStore {
       return this.transaction(() => {
         const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
         requireThat(existing, `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
+        const isMember = Boolean(
+          this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey)
+        );
+        if (existing.is_private === 1 && !isMember) {
+          throw new JunctionError('NOT_FOUND', `Space "${spaceId}" does not exist`, 404);
+        }
         requireThat(
           !existing.managed_by,
           `Space "${spaceId}" is managed automatically by ${existing.managed_by}`,
@@ -1772,7 +1801,7 @@ export class JunctionStore {
           403
         );
         requireThat(
-          this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey),
+          isMember,
           `You must be a member of space "${spaceId}" to update it`,
           'FORBIDDEN',
           403
@@ -1796,18 +1825,18 @@ export class JunctionStore {
       return this.transaction(() => {
         const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
         requireThat(existing, `Space "${spaceId}" does not exist. Create it first with action: "create".`, 'NOT_FOUND', 404);
+        const isMember = Boolean(
+          this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey)
+        );
+        if (existing.is_private === 1 && !isMember) {
+          throw new JunctionError('NOT_FOUND', `Space "${spaceId}" does not exist. Create it first with action: "create".`, 404);
+        }
         requireThat(
           !existing.managed_by,
           `Membership for space "${spaceId}" is managed automatically by ${existing.managed_by}`,
           'FORBIDDEN',
           403
         );
-        if (existing.is_private === 1) {
-          const isMember = Boolean(
-            this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey)
-          );
-          requireThat(isMember, `Space "${spaceId}" does not exist. Create it first with action: "create".`, 'NOT_FOUND', 404);
-        }
         this.db.prepare('INSERT OR IGNORE INTO space_members(space_id, session_key, joined_at) VALUES(?, ?, ?)')
           .run(spaceId, sessionKey, now);
         return { space: spaceId, name: existing.name, defaultWake: Boolean(existing.default_wake), joined: true };
@@ -1815,9 +1844,17 @@ export class JunctionStore {
     }
 
     requireThat(spaceId !== DEFAULT_SPACE, `Cannot leave default space "${DEFAULT_SPACE}"`);
-    const leaveSpace = this.db.prepare('SELECT managed_by FROM spaces WHERE id = ?').get(spaceId);
-    if (leaveSpace?.managed_by) {
-      throw new JunctionError('FORBIDDEN', `Membership for space "${spaceId}" is managed automatically by ${leaveSpace.managed_by}`, 403);
+    const leaveSpace = this.db.prepare('SELECT managed_by, is_private FROM spaces WHERE id = ?').get(spaceId);
+    if (leaveSpace) {
+      const isMember = Boolean(
+        this.db.prepare('SELECT 1 FROM space_members WHERE space_id = ? AND session_key = ?').get(spaceId, sessionKey)
+      );
+      if (leaveSpace.is_private === 1 && !isMember) {
+        return { space: spaceId, joined: false };
+      }
+      if (leaveSpace.managed_by) {
+        throw new JunctionError('FORBIDDEN', `Membership for space "${spaceId}" is managed automatically by ${leaveSpace.managed_by}`, 403);
+      }
     }
     this.db.prepare('DELETE FROM space_members WHERE space_id = ? AND session_key = ?')
       .run(spaceId, sessionKey);
@@ -2079,6 +2116,14 @@ export class JunctionStore {
             requireThat(parent.sender_session_key !== 'system', 'Cannot reply directly to a system message without explicit recipients');
             if (parent.sender_kind === 'human') {
               targetSpecs = [];
+            } else if (parent.sender_session_key.startsWith('import:')) {
+              const liveAuthor = this.db.prepare(`
+                SELECT s.session_key FROM sessions s
+                JOIN space_members m ON m.session_key = s.session_key
+                WHERE m.space_id = ? AND s.handle = ? AND s.status != 'deregistered' AND s.session_key != ?
+                LIMIT 1
+              `).get(parent.space, parent.sender_handle, senderKey);
+              targetSpecs = liveAuthor ? [liveAuthor.session_key] : [];
             } else {
               targetSpecs = [parent.sender_session_key];
             }
@@ -2423,7 +2468,8 @@ export class JunctionStore {
         const toTouch = delRows.filter((d) => !d.read_at || (markAck && d.state !== 'acknowledged'));
         if (toTouch.length > 0) {
           const now = new Date().toISOString();
-          let ackedAny = false;
+          const ackedEvents = [];
+          const msgById = new Map(spaceMsgs.map((m) => [m.messageId, m]));
           this.transaction(() => {
             for (const d of toTouch) {
               if (markAck && d.state !== 'acknowledged') {
@@ -2436,7 +2482,18 @@ export class JunctionStore {
                 d.state = 'acknowledged';
                 d.read_at = d.read_at || now;
                 d.acked_at = now;
-                ackedAny = true;
+                if (spaceRow.kind === 'team') {
+                  ackedEvents.push({
+                    type: 'delivery',
+                    space: spaceId,
+                    seq: msgById.get(d.message_id)?.seq ?? null,
+                    messageId: d.message_id,
+                    deliveryId: d.id,
+                    recipient: rawSelf?.handle || sessionKey,
+                    state: 'acknowledged',
+                    updatedAt: now,
+                  });
+                }
               } else if (!d.read_at) {
                 this.db.prepare('UPDATE deliveries SET read_at = COALESCE(read_at, ?) WHERE id = ?')
                   .run(now, d.id);
@@ -2444,7 +2501,10 @@ export class JunctionStore {
               }
             }
           });
-          if (ackedAny) this.events.emit('change');
+          for (const ev of ackedEvents) this.events.emit('space_event', ev);
+          if (ackedEvents.length > 0 || (markAck && toTouch.some((d) => d.acked_at === now))) {
+            this.events.emit('change');
+          }
         }
       }
 
@@ -2518,6 +2578,7 @@ export class JunctionStore {
     const needsAck = markAck && rows.some((r) => r.state !== 'acknowledged');
     if (rows.length > 0 && (needsReadStamp || needsAck)) {
       const now = new Date().toISOString();
+      const ackedEvents = [];
       this.transaction(() => {
         for (const r of rows) {
           if (markAck && r.state !== 'acknowledged') {
@@ -2530,6 +2591,21 @@ export class JunctionStore {
             r.state = 'acknowledged';
             r.read_at = r.read_at || now;
             r.acked_at = now;
+            const spInfo = this.db.prepare(
+              'SELECT m.seq, sp.kind AS space_kind FROM messages m JOIN spaces sp ON sp.id = m.space WHERE m.id = ?'
+            ).get(r.message_id);
+            if (spInfo?.space_kind === 'team') {
+              ackedEvents.push({
+                type: 'delivery',
+                space: r.space,
+                seq: spInfo.seq ?? null,
+                messageId: r.message_id,
+                deliveryId: r.delivery_id,
+                recipient: rawSelf?.handle || sessionKey,
+                state: 'acknowledged',
+                updatedAt: now,
+              });
+            }
           } else if (!r.read_at) {
             this.db.prepare('UPDATE deliveries SET read_at = COALESCE(read_at, ?) WHERE id = ?')
               .run(now, r.delivery_id);
@@ -2537,6 +2613,7 @@ export class JunctionStore {
           }
         }
       });
+      for (const ev of ackedEvents) this.events.emit('space_event', ev);
       if (needsAck) {
         this.events.emit('change');
       }
@@ -2589,8 +2666,9 @@ export class JunctionStore {
 
     const uniqueIds = [...new Set(ids)];
     const now = new Date().toISOString();
-    const acknowledged = this.transaction(() => {
+    const { acknowledged, ackedEvents } = this.transaction(() => {
       const out = [];
+      const events = [];
       for (const messageId of uniqueIds) {
         const row = this.db.prepare(
           'SELECT * FROM deliveries WHERE message_id = ? AND recipient_session_key = ?'
@@ -2603,12 +2681,28 @@ export class JunctionStore {
                 lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL
             WHERE id = ?
           `).run(now, now, row.id);
+          const spInfo = this.db.prepare(
+            'SELECT m.space, m.seq, sp.kind AS space_kind FROM messages m JOIN spaces sp ON sp.id = m.space WHERE m.id = ?'
+          ).get(messageId);
+          if (spInfo?.space_kind === 'team') {
+            events.push({
+              type: 'delivery',
+              space: spInfo.space,
+              seq: spInfo.seq ?? null,
+              messageId,
+              deliveryId: row.id,
+              recipient: row.recipient_handle,
+              state: 'acknowledged',
+              updatedAt: now,
+            });
+          }
         }
         out.push({ messageId, deliveryId: row.id, state: 'acknowledged', ackedAt: row.acked_at || now });
       }
-      return out;
+      return { acknowledged: out, ackedEvents: events };
     });
 
+    for (const ev of ackedEvents) this.events.emit('space_event', ev);
     this.events.emit('change');
     return {
       ...(deregisteredHint ? { deregisteredHint } : {}),
@@ -3464,6 +3558,7 @@ export class JunctionStore {
       const now = new Date().toISOString();
       const existing = this.db.prepare('SELECT * FROM spaces WHERE id = ?').get(spaceId);
       requireThat(existing, `Space "${spaceId}" does not exist`, 'NOT_FOUND', 404);
+      requireThat(existing.kind === 'team', `Space "${spaceId}" is not a team space`);
 
       this.db.prepare('UPDATE spaces SET paused = ?, pause_reason = ? WHERE id = ?')
         .run(paused ? 1 : 0, paused ? reason : null, spaceId);
@@ -3484,6 +3579,11 @@ export class JunctionStore {
             SET state = 'queued', retry_at = 0, updated_at = ?
             WHERE state = 'held'
               AND recipient_session_key IN (${placeholders})
+              AND message_id IN (
+                SELECT m.id FROM messages m
+                JOIN spaces sp ON sp.id = m.space
+                WHERE sp.paused = 0
+              )
           `).run(now, ...releaseSessionKeys).changes;
         }
       }
@@ -3894,13 +3994,17 @@ export class JunctionStore {
 
     let since = null;
     if (args.since !== undefined) {
-      since = requireString(args.since, 'since', { min: 1, max: 64 });
-      requireThat(Number.isFinite(Date.parse(since)), `Invalid since timestamp: ${since}`);
+      const rawSince = requireString(args.since, 'since', { min: 1, max: 64 });
+      const sinceMs = Date.parse(rawSince);
+      requireThat(Number.isFinite(sinceMs), `Invalid since timestamp: ${rawSince}`);
+      since = new Date(sinceMs).toISOString();
     }
     let until = null;
     if (args.until !== undefined) {
-      until = requireString(args.until, 'until', { min: 1, max: 64 });
-      requireThat(Number.isFinite(Date.parse(until)), `Invalid until timestamp: ${until}`);
+      const rawUntil = requireString(args.until, 'until', { min: 1, max: 64 });
+      const untilMs = Date.parse(rawUntil);
+      requireThat(Number.isFinite(untilMs), `Invalid until timestamp: ${rawUntil}`);
+      until = new Date(untilMs).toISOString();
     }
     const limit = requireInt(args.limit, 50, 1, 100, 'limit');
 

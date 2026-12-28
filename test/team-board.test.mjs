@@ -333,20 +333,44 @@ describe('Standing Team Board on Junction (TASK-057 / IO TASK-1786.02 & .04)', (
     assert.equal(raceReceipt.deliveries[0].state, 'held');
     assert.equal(raceReceipt.deliveries[0].evidence.held, true);
 
+    // 3b. Rebinding a paused seat preserves state: 'held' (never wakes on lane switch);
+    // deprovisioning a paused seat cancels its 'held' delivery so resume never wakes a removed seat
+    const workerRebound = { vendor: 'codex', nativeId: 'cccccccc-3333-4333-8333-333333333333', meta: { ioGateway: true, ioChatId: 'chat-m' } };
+    const rbHeld = store.rebindSession({
+      fromSessionKey: `claude-code:${member.nativeId}`,
+      to: { vendor: 'codex', nativeId: workerRebound.nativeId, meta: { ioGateway: true } },
+    });
+    assert.equal(rbHeld.rebound, true);
+    assert.equal(rbHeld.requeuedDeliveries, 0);
+    const afterRebindReceipt = store.readReceipt(lead, { messageId: raceMsg.messageId });
+    assert.equal(afterRebindReceipt.deliveries[0].state, 'held');
+    assert.equal(afterRebindReceipt.deliveries[0].recipientSessionKey, `codex:${workerRebound.nativeId}`);
+
+    // Acking delivered #1 emits a 'delivery' (acknowledged) SSE event
+    store.ackMessage(workerRebound, { messageId: heldMsg.messageId });
+
+    const depHeld = store.deprovisionSession({ ioChatId: 'chat-m' });
+    assert.equal(depHeld.deprovisioned, true);
+    assert.equal(depHeld.cancelledDeliveries, 1);
+    assert.equal(store.readReceipt(lead, { messageId: raceMsg.messageId }).deliveries[0].state, 'failed');
+
     // 4. Non-team general messages do NOT attach meta on input/notify (100% backward compatible)
+    const otherTarget = { vendor: 'claude-code', nativeId: 'dddddddd-4444-4444-8444-444444444444', meta: { ioGateway: true } };
+    store.register(otherTarget, { handle: 'general-peer', description: 'General peer.' });
     forceHeld = false;
     notifyFrames.length = 0;
-    store.sendMessage(lead, { recipients: ['team-worker'], text: 'Normal general DM' });
+    store.sendMessage(lead, { recipients: ['general-peer'], text: 'Normal general DM' });
     await dispatcher.pump();
     assert.equal(notifyFrames.length, 1);
     assert.equal('meta' in notifyFrames[0].params, false);
 
-    // Verify SSE client received space_state, message, and delivery events for team-ops
+    // Verify SSE client received space_state, message, and delivery (including acknowledged) events for team-ops
     await new Promise((r) => setTimeout(r, 80));
     const types = new Set(receivedEvents.map((e) => e.type));
     assert.ok(types.has('space_state'));
     assert.ok(types.has('message'));
     assert.ok(types.has('delivery'));
+    assert.ok(receivedEvents.some((e) => e.type === 'delivery' && e.state === 'acknowledged'));
   });
 
   it('imports historical swarm_board_posts idempotently with zero deliveries and enforces private space & outside-comms query boundaries', async () => {
@@ -400,9 +424,12 @@ describe('Standing Team Board on Junction (TASK-057 / IO TASK-1786.02 & .04)', (
     assert.equal(imp2.imported, 0);
     assert.equal(imp2.skipped, 2);
 
-    // Next live post gets #3
+    // Next live post gets #3; replying to imported historical agent post #2 without explicit recipients succeeds cleanly
     const post3 = store.sendMessage(pcLead, { space: 'team-pc', recipients: [], text: 'First post after import' });
     assert.equal(post3.seq, 3);
+    const replyToImported = store.sendMessage(pcLead, { replyTo: importedMsgs[1].messageId, text: 'Following up on imported #2' });
+    assert.equal(replyToImported.seq, 4);
+    assert.equal(replyToImported.replyToSeq, 2);
 
     // Colliding seq with different teamRunId returns 409 CONFLICT
     assert.equal((await fetch(`${baseUrl}/api/spaces/team-pc/import`, {
@@ -414,7 +441,8 @@ describe('Standing Team Board on Junction (TASK-057 / IO TASK-1786.02 & .04)', (
       }),
     })).status, 409);
 
-    // 2. Private space visibility: ext-a cannot see team-secret in list_agents, spaces, send_message, or read_messages
+    // 2. Private space & IO-managed isolation:
+    // - ext-a cannot see team-secret in list_agents, spaces, send_message, read_messages, manage_space, OR self-join via register
     store.sendMessage(pcLead, { space: 'team-secret', recipients: [], text: 'Top secret note' });
     const extList = store.listAgents(extA, { verbose: true });
     assert.equal(extList.spaces.some((s) => s.id === 'team-secret'), false);
@@ -423,6 +451,16 @@ describe('Standing Team Board on Junction (TASK-057 / IO TASK-1786.02 & .04)', (
     assert.throws(() => store.listAgents(extA, { space: 'team-secret' }), /does not exist/);
     assert.throws(() => store.sendMessage(extA, { space: 'team-secret', recipients: [], text: 'Probe' }), /does not exist/);
     assert.throws(() => store.readMessages(extA, { space: 'team-secret', scope: 'space' }), /does not exist/);
+    // manage_space hides private space existence (404 on join/update, joined:false on leave)
+    assert.throws(() => store.manageSpace(extA, { action: 'join', space: 'team-secret' }), (err) => err.status === 404);
+    assert.throws(() => store.manageSpace(extA, { action: 'update', space: 'team-secret', name: 'X' }), (err) => err.status === 404);
+    assert.equal(store.manageSpace(extA, { action: 'leave', space: 'team-secret' }).joined, false);
+    // register({ spaces: [...] }) cannot self-join private (404) or IO-managed public (403) spaces
+    assert.throws(() => store.register(extA, { spaces: ['team-secret'] }), (err) => err.status === 404);
+    assert.throws(() => store.register(extA, { spaces: ['team-pc'] }), (err) => err.status === 403);
+    // setSpaceState rejects non-team custom spaces (400)
+    store.manageSpace(extA, { action: 'create', space: 'custom-non-team' });
+    assert.throws(() => store.setSpaceState('custom-non-team', { paused: true }), (err) => err.status === 400);
 
     // 3. Outside-comms query (POST /api/messages/query):
     // - ext-a sends DM to pc-mgr in general (before lane switch)
@@ -465,6 +503,37 @@ describe('Standing Team Board on Junction (TASK-057 / IO TASK-1786.02 & .04)', (
     // Auth & Origin checks on new endpoints
     assert.equal((await fetch(`${baseUrl}/api/spaces/team-pc/messages`)).status, 401);
     assert.equal((await fetch(`${baseUrl}/api/events`, { headers: { ...authHeaders, origin: 'https://evil.example' } })).status, 403);
+  });
+
+  it('closes server.close() cleanly without deadlocking while SSE /api/events clients are connected', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'junction-sse-close-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new JunctionStore(join(dir, 'junction.db'));
+    const token = 'sse-close-token-0123456789abcdef';
+    const server = createJunctionHttpServer(store, { token });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+
+    const sseRes = await fetch(`http://127.0.0.1:${port}/api/events`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const firstChunk = await reader.read();
+    assert.equal(firstChunk.done, false);
+
+    // server.close() must resolve promptly (<500ms) by ending active SSE streams
+    const startedAt = Date.now();
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('server.close() deadlocked with active SSE client')), 1000);
+      server.close(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    assert.ok(Date.now() - startedAt < 500);
+    await reader.cancel().catch(() => {});
+    store.close();
   });
 
   it('migrates a pre-TASK-057 SQLite database cleanly without losing data', () => {

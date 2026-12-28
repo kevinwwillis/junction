@@ -566,11 +566,13 @@ export function createJunctionHttpServer(store, {
     }
   });
 
-  server.on('close', () => {
+  const origClose = server.close.bind(server);
+  server.close = (cb) => {
     for (const cleanup of [...sseCleanups]) {
       cleanup();
     }
-  });
+    return origClose(cb);
+  };
 
   return server;
 }
