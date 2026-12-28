@@ -184,8 +184,9 @@ export async function sendIoGatewayNotify({
   gatewayUrl = null,
   socketPath = null,
   tokenFile = null,
-  lane,
-  nativeId,
+  lane = null,
+  nativeId = null,
+  chatId = null,
   clientId,
   input,
   title = '',
@@ -198,6 +199,17 @@ export async function sendIoGatewayNotify({
     return {
       status: 'error',
       reason: 'IO gateway wake option must be a boolean',
+      gatewayUrl: fallbackUrl,
+      authError: false,
+    };
+  }
+  const hasChatId = typeof chatId === 'string' && chatId.trim().length > 0;
+  const hasLaneNative = typeof lane === 'string' && lane.trim().length > 0
+    && typeof nativeId === 'string' && nativeId.trim().length > 0;
+  if (!hasChatId && !hasLaneNative) {
+    return {
+      status: 'error',
+      reason: 'IO gateway notify requires either chatId or (lane, nativeId)',
       gatewayUrl: fallbackUrl,
       authError: false,
     };
@@ -258,12 +270,14 @@ export async function sendIoGatewayNotify({
 
     const sendNotifyFrame = () => {
       phase = 'notify';
+      const targetParams = hasLaneNative
+        ? { lane, nativeId }
+        : { chatId: chatId.trim() };
       ws.send(JSON.stringify({
         id: 1,
         method: 'input/notify',
         params: {
-          lane,
-          nativeId,
+          ...targetParams,
           clientId,
           sender,
           input: boundedInput,

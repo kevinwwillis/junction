@@ -3,6 +3,7 @@ import { sendOpenCodeSynthetic } from './opencode-client.mjs';
 import { sendCodexCliQueue } from './codex-cli-client.mjs';
 
 const PUSH_ROUTES = [
+  'push-io-chat',
   'push-io-or-opencode',
   'push-io-claude',
   'push-io-or-claude-socket',
@@ -121,14 +122,16 @@ export class PushDispatcher {
     let lastAuthError = null;
     let lastUnsupportedReason = null;
     const wake = envelope.wake !== false;
+    const byChatId = lane === null && envelope.routeKind === 'push-io-chat';
     for (const gw of this.ioGateways) {
       if (!gw || (!gw.url && !gw.socketPath)) continue;
       const res = await this.ioNotify({
         gatewayUrl: gw.url ?? null,
         socketPath: gw.socketPath ?? null,
         tokenFile: gw.tokenFile ?? null,
-        lane,
-        nativeId: envelope.nativeId,
+        ...(byChatId
+          ? { chatId: envelope.nativeId }
+          : { lane, nativeId: envelope.nativeId }),
         clientId: `junction:${envelope.deliveryId}`,
         input: envelope.wakeText,
         title: `Junction: ${envelope.senderHandle} (${envelope.space})`,
@@ -140,7 +143,7 @@ export class PushDispatcher {
           evidence: {
             source: 'io-gateway',
             gatewayUrl: res.gatewayUrl,
-            lane,
+            lane: byChatId ? 'io' : lane,
             inputSeq: res.inputSeq ?? null,
             ...(res.deferred ? { deferred: true } : {}),
             ...(typeof res.queuedCount === 'number' ? { queuedCount: res.queuedCount } : {}),
@@ -189,6 +192,36 @@ export class PushDispatcher {
     const nextAttempt = envelope.attempt + 1;
     const silent = envelope.wake === false;
     try {
+      if (envelope.routeKind === 'push-io-chat') {
+        const ioRes = this.ioGateways.length > 0
+          ? await this.#tryIoGateways(null, envelope)
+          : { outcome: 'not_found' };
+        if (ioRes.outcome === 'delivered') {
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'delivered',
+            evidence: ioRes.evidence,
+            incrementAttempt: true,
+          });
+          return;
+        }
+        if (silent && (ioRes.outcome === 'unsupported' || ioRes.outcome === 'not_found')) {
+          this.#deferSilent(envelope, ioRes.reason);
+          return;
+        }
+        if (ioRes.outcome === 'not_found') {
+          this.#safeComplete(envelope.deliveryId, envelope.leaseId, {
+            outcome: 'failed',
+            error: this.ioGateways.length > 0
+              ? 'IO gateway returned 404 for IO chatId'
+              : 'No IO gateway configured for IO chat delivery',
+            incrementAttempt: true,
+          });
+          return;
+        }
+        this.#retryOrFail(envelope, nextAttempt, ioRes.reason);
+        return;
+      }
+
       if (envelope.routeKind === 'push-io-codex') {
         const ioRes = this.ioGateways.length > 0
           ? await this.#tryIoGateways('codex', envelope)

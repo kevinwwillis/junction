@@ -292,6 +292,39 @@ export function createJunctionHttpServer(store, {
         return sendJson(res, 200, result);
       }
 
+      if (req.method === 'POST' && path === '/api/sessions/provision') {
+        const body = requirePlainObject(await readJsonBody(req), [
+          'ioChatId', 'vendor', 'nativeId', 'handle', 'displayName', 'description',
+          'tags', 'ownedRepos', 'spaces', 'allowUnregisteredSenders',
+          'teamRunId', 'workerId', 'sessionTitle', 'meta',
+        ]);
+        const result = store.provisionSession(body);
+        log({
+          event: 'session.provision',
+          provisioned: result.provisioned,
+          alreadyRegistered: result.alreadyRegistered,
+          handle: result.handle || null,
+          durationMs: Math.round(performance.now() - started),
+        });
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'POST' && path === '/api/sessions/deprovision') {
+        const body = requirePlainObject(await readJsonBody(req), [
+          'ioChatId', 'sessionKey', 'handle', 'teamRunId', 'workerId', 'reason',
+        ]);
+        const result = store.deprovisionSession(body);
+        log({
+          event: 'session.deprovision',
+          deprovisioned: result.deprovisioned,
+          count: result.count,
+          cancelledDeliveries: result.cancelledDeliveries,
+          reason: body.reason || null,
+          durationMs: Math.round(performance.now() - started),
+        });
+        return sendJson(res, 200, result);
+      }
+
       if (req.method === 'GET' && path === '/api/feedback') {
         const status = url.searchParams.get('status') || null;
         const limitRaw = url.searchParams.get('limit');

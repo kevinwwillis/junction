@@ -740,4 +740,93 @@ describe('PushDispatcher (IO Prod + Standalone OpenCode)', () => {
     assert.equal('wake' in oldFrames[0].params, false);
     assert.equal(store.readReceipt(sender, { messageId: wakeSent.messageId }).deliveries[0].state, 'delivered');
   });
+
+  it('delivers unopened IO standing seats via push-io-chat using chatId over notify.sock (waking, silent, and 404)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'junction-push-io-chat-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    const sockPath = join(dir, 'notify.sock');
+    const frames = [];
+    const server = createServer();
+    const wss = new WebSocketServer({ server });
+    wss.on('connection', (ws) => {
+      ws.on('message', (buf) => {
+        const msg = JSON.parse(buf.toString('utf8'));
+        frames.push(msg);
+        if (msg.method === 'notify/capabilities') {
+          ws.send(JSON.stringify({ id: msg.id, result: { ok: true, capabilities: { silentNotify: true } } }));
+          return;
+        }
+        if (msg.method === 'input/notify' && msg.params?.chatId === 'chat-unopened-1') {
+          ws.send(JSON.stringify({
+            id: msg.id,
+            result: {
+              sessionId: 'chat-unopened-1',
+              inputSeq: 12,
+              ...(msg.params.wake === false ? { deferred: true, queuedCount: 1 } : {}),
+            },
+          }));
+          return;
+        }
+        ws.send(JSON.stringify({ id: msg.id, error: { code: 404, message: 'chat not found' } }));
+      });
+    });
+    await new Promise((resolve) => server.listen(sockPath, resolve));
+    cleanups.push(async () => {
+      wss.close();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    const store = new JunctionStore(join(dir, 'junction.db'));
+    cleanups.push(() => store.close());
+
+    const sender = { vendor: 'antigravity', nativeId: '99999999-9999-4999-8999-999999999999', meta: { ioGateway: true } };
+    store.register(sender, { handle: 'outside-sender', description: 'Outside caller.' });
+    store.provisionSession({
+      ioChatId: 'chat-unopened-1',
+      handle: 'pc-guidance',
+      displayName: 'PC Guidance',
+      description: 'Guidance on the PC Management team in IO (description not yet written by member).',
+      tags: ['pc', 'guidance', 'team-seat'],
+      teamRunId: 'run-pc',
+      workerId: 'worker-guidance',
+    });
+    store.provisionSession({
+      ioChatId: 'chat-missing-404',
+      handle: 'pc-missing',
+      description: 'Missing seat placeholder.',
+    });
+
+    const dispatcher = new PushDispatcher(store, { ioGateways: [{ socketPath: sockPath }] });
+
+    // Waking message sends chatId (no lane/nativeId)
+    const wakeMsg = store.sendMessage(sender, { recipients: ['pc-guidance'], text: 'Wake unopened seat' });
+    await dispatcher.pump();
+    const wakeDel = store.readReceipt(sender, { messageId: wakeMsg.messageId }).deliveries[0];
+    assert.equal(wakeDel.state, 'delivered');
+    assert.equal(wakeDel.routeKind, 'push-io-chat');
+    assert.equal(wakeDel.evidence.lane, 'io');
+    const wakeFrame = frames.find((f) => f.method === 'input/notify' && f.params.chatId === 'chat-unopened-1');
+    assert.ok(wakeFrame);
+    assert.equal('lane' in wakeFrame.params, false);
+    assert.equal('nativeId' in wakeFrame.params, false);
+
+    // Silent message probes notify/capabilities and sends { chatId, wake: false }
+    frames.length = 0;
+    const silentMsg = store.sendMessage(sender, { recipients: ['pc-guidance'], wake: false, text: 'Silent note to unopened seat' });
+    await dispatcher.pump();
+    const silentDel = store.readReceipt(sender, { messageId: silentMsg.messageId }).deliveries[0];
+    assert.equal(silentDel.state, 'delivered');
+    assert.equal(silentDel.deferred, true);
+    assert.equal(silentDel.evidence.deferred, true);
+    assert.ok(frames.some((f) => f.method === 'notify/capabilities'));
+    assert.equal(frames.find((f) => f.method === 'input/notify').params.wake, false);
+
+    // 404 fails cleanly without fallback
+    const missMsg = store.sendMessage(sender, { recipients: ['pc-missing'], text: 'Unknown chat' });
+    await dispatcher.pump();
+    const missDel = store.readReceipt(sender, { messageId: missMsg.messageId }).deliveries[0];
+    assert.equal(missDel.state, 'failed');
+    assert.match(missDel.error, /404/);
+  });
 });

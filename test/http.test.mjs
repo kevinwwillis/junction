@@ -468,4 +468,208 @@ describe('Junction v2 HTTP server', () => {
       body: JSON.stringify({ fromSessionKey: `antigravity:${agyLane.nativeId}`, to: { vendor: 'codex', nativeId: codexLane.nativeId } }),
     })).status, 403);
   });
+
+  it('provisions and deprovisions IO standing team seats, tracks descriptionSource/descriptionUpdatedAt, and auto-rebinds on turn 1', async () => {
+    const { store, baseUrl, token } = await startServer();
+    const authHeaders = { authorization: `Bearer ${token}` };
+    const rpc = (method, caller, args) => fetch(`${baseUrl}/api/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ method, caller, args }),
+    });
+    const provision = (body) => fetch(`${baseUrl}/api/sessions/provision`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders },
+      body: JSON.stringify(body),
+    });
+    const deprovision = (body) => fetch(`${baseUrl}/api/sessions/deprovision`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders },
+      body: JSON.stringify(body),
+    });
+
+    // 1. Provision an unopened standing team seat with only ioChatId -> vendor 'io' / push-io-chat
+    const p1Res = await provision({
+      ioChatId: 'chat-seat-perf',
+      handle: 'io-perf',
+      displayName: 'IO Performance',
+      description: 'Performance on the IO team in IO (description not yet written by member).',
+      tags: ['io', 'perf', 'team-seat'],
+      teamRunId: 'run-io-team',
+      workerId: 'worker-perf',
+      sessionTitle: 'IO · @perf',
+    });
+    assert.equal(p1Res.status, 200);
+    const p1 = await p1Res.json();
+    assert.equal(p1.provisioned, true);
+    assert.equal(p1.alreadyRegistered, false);
+    assert.equal(p1.handle, 'io-perf');
+    assert.equal(p1.sessionKey, 'io:chat-seat-perf');
+    assert.equal(p1.agent.platform, 'IO');
+    assert.equal(p1.agent.routeKind, 'push-io-chat');
+    assert.equal(p1.agent.descriptionSource, 'placeholder');
+    assert.equal(p1.agent.descriptionUpdatedAt, null);
+    assert.equal(p1.agent.meta.ioGateway, true);
+    assert.equal(p1.agent.meta.ioChatId, 'chat-seat-perf');
+    assert.equal(p1.agent.meta.teamRunId, 'run-io-team');
+    assert.equal(p1.agent.meta.workerId, 'worker-perf');
+    assert.deepEqual(p1.agent.tags, ['io', 'perf', 'team-seat']);
+
+    // Idempotent re-provision updates placeholder wording without marking agent-authored
+    const p1AgainRes = await provision({
+      ioChatId: 'chat-seat-perf',
+      handle: 'ignored-new-handle',
+      description: 'Perf specialist on the IO team in IO (description not yet written by member).',
+      tags: ['io', 'latency'],
+      teamRunId: 'run-io-team',
+      workerId: 'worker-perf',
+    });
+    assert.equal(p1AgainRes.status, 200);
+    const p1Again = await p1AgainRes.json();
+    assert.equal(p1Again.provisioned, false);
+    assert.equal(p1Again.alreadyRegistered, true);
+    assert.equal(p1Again.handle, 'io-perf');
+    assert.equal(p1Again.agent.descriptionSource, 'placeholder');
+    assert.equal(p1Again.agent.descriptionUpdatedAt, null);
+    assert.match(p1Again.agent.description, /^Perf specialist/);
+    assert.deepEqual(p1Again.agent.tags, ['io', 'perf', 'team-seat', 'latency']);
+
+    // Peer sends a message to the unopened seat before turn 1
+    const peer = { vendor: 'antigravity', nativeId: '11111111-1111-4111-8111-111111111111', meta: { ioGateway: true } };
+    await rpc('register', peer, { handle: 'outside-peer', description: 'Outside caller.' });
+    const msgBeforeTurn1 = await (await rpc('send_message', peer, {
+      recipients: ['io-perf'],
+      text: 'Hello unopened seat!',
+    })).json();
+    assert.equal(msgBeforeTurn1.deliveries[0].routeKind, 'push-io-chat');
+    assert.equal(msgBeforeTurn1.deliveries[0].state, 'queued');
+
+    // 2. Turn 1: seat wakes up on Claude and calls register WITHOUT handle (only description)
+    const seatClaude = {
+      vendor: 'claude-code',
+      nativeId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+      meta: { ioGateway: true, ioChatId: 'chat-seat-perf', claudeDesktop: false },
+    };
+    const r1Res = await rpc('register', seatClaude, {
+      description: 'Profiles IO latency, startup speed, and memory regressions. Contact me for perf audits.',
+    });
+    assert.equal(r1Res.status, 200);
+    const r1 = await r1Res.json();
+    assert.equal(r1.agent.handle, 'io-perf');
+    assert.equal(r1.agent.sessionKey, `claude-code:${seatClaude.nativeId}`);
+    assert.equal(r1.agent.platform, 'IO (Claude)');
+    assert.equal(r1.agent.routeKind, 'push-io-claude');
+    assert.equal(r1.agent.descriptionSource, 'agent');
+    assert.ok(typeof r1.agent.descriptionUpdatedAt === 'string' && r1.agent.descriptionUpdatedAt.length > 0);
+    assert.equal(r1.agent.meta.ioChatId, 'chat-seat-perf');
+    assert.equal(r1.agent.meta.teamRunId, 'run-io-team');
+    assert.equal(r1.agent.meta.workerId, 'worker-perf');
+
+    // Queued message from before turn 1 followed the auto-rebind onto push-io-claude
+    const receiptAfterTurn1 = await (await rpc('read_receipt', peer, { messageId: msgBeforeTurn1.messageId })).json();
+    assert.equal(receiptAfterTurn1.deliveries[0].recipientSessionKey, `claude-code:${seatClaude.nativeId}`);
+    assert.equal(receiptAfterTurn1.deliveries[0].routeKind, 'push-io-claude');
+
+    // Re-provisioning an already-registered agent-authored member must NEVER rename handle, overwrite description, or downgrade to io:<chatId>
+    const pExistingRes = await provision({
+      ioChatId: 'chat-seat-perf',
+      handle: 'would-rename',
+      description: 'Should NOT overwrite agent description.',
+      tags: ['perf', 'extra-tag'],
+      teamRunId: 'run-io-team',
+      workerId: 'worker-perf',
+    });
+    assert.equal(pExistingRes.status, 200);
+    const pExisting = await pExistingRes.json();
+    assert.equal(pExisting.provisioned, false);
+    assert.equal(pExisting.alreadyRegistered, true);
+    assert.equal(pExisting.handle, 'io-perf');
+    assert.equal(pExisting.sessionKey, `claude-code:${seatClaude.nativeId}`);
+    assert.equal(pExisting.agent.descriptionSource, 'agent');
+    assert.equal(pExisting.agent.description, 'Profiles IO latency, startup speed, and memory regressions. Contact me for perf audits.');
+    assert.equal(pExisting.agent.descriptionUpdatedAt, r1.agent.descriptionUpdatedAt);
+    assert.ok(pExisting.agent.tags.includes('extra-tag'));
+
+    // GET /api/agents exposes all scheduled-check fields
+    const agentsBody = await (await fetch(`${baseUrl}/api/agents?query=io-perf`, { headers: authHeaders })).json();
+    const listedSeat = agentsBody.agents.find((a) => a.handle === 'io-perf');
+    assert.ok(listedSeat);
+    assert.equal(listedSeat.descriptionSource, 'agent');
+    assert.equal(listedSeat.descriptionUpdatedAt, r1.agent.descriptionUpdatedAt);
+    assert.equal(listedSeat.meta.ioChatId, 'chat-seat-perf');
+    assert.equal(listedSeat.meta.teamRunId, 'run-io-team');
+    assert.equal(listedSeat.meta.workerId, 'worker-perf');
+
+    // 3. Provisioning with handle collision returns 409 CONFLICT without displacing existing owner
+    const collisionRes = await provision({
+      ioChatId: 'chat-collision',
+      handle: 'io-perf',
+      description: 'Duplicate handle attempt.',
+    });
+    assert.equal(collisionRes.status, 409);
+
+    // 4. Provisioning an unopened seat then materializing it explicitly via provision(vendor, nativeId)
+    await provision({
+      ioChatId: 'chat-materialize',
+      handle: 'sttc-ras',
+      description: 'RAS on the STTC team in IO (description not yet written by member).',
+      teamRunId: 'run-sttc',
+      workerId: 'worker-ras',
+    });
+    const matRes = await provision({
+      ioChatId: 'chat-materialize',
+      vendor: 'antigravity',
+      nativeId: '22222222-2222-4222-8222-222222222222',
+      teamRunId: 'run-sttc',
+      workerId: 'worker-ras',
+    });
+    assert.equal(matRes.status, 200);
+    const mat = await matRes.json();
+    assert.equal(mat.rebound, true);
+    assert.equal(mat.sessionKey, 'antigravity:22222222-2222-4222-8222-222222222222');
+    assert.equal(mat.agent.descriptionSource, 'placeholder');
+    assert.equal(mat.agent.descriptionUpdatedAt, null);
+    assert.equal(mat.agent.meta.teamRunId, 'run-sttc');
+    assert.equal(mat.agent.meta.workerId, 'worker-ras');
+
+    // 5. Deprovision guard mismatch is a no-op; matching deprovision releases handle and cancels pending deliveries
+    const msgBeforeLeave = await (await rpc('send_message', peer, {
+      recipients: ['io-perf'],
+      text: 'Pending before seat leaves',
+    })).json();
+    const wrongGuardRes = await deprovision({ ioChatId: 'chat-seat-perf', teamRunId: 'wrong-team' });
+    assert.equal(wrongGuardRes.status, 200);
+    assert.equal((await wrongGuardRes.json()).deprovisioned, false);
+
+    const depRes = await deprovision({ ioChatId: 'chat-seat-perf', teamRunId: 'run-io-team', reason: 'left-team' });
+    assert.equal(depRes.status, 200);
+    const dep = await depRes.json();
+    assert.equal(dep.deprovisioned, true);
+    assert.equal(dep.count, 1);
+    assert.equal(dep.cancelledDeliveries, 2); // both queued messages for io-perf cancelled
+    assert.equal(dep.sessions[0].releasedHandle, 'io-perf');
+    assert.equal(store.getSessionByHandle('io-perf'), null);
+    const cancelledReceipt = await (await rpc('read_receipt', peer, { messageId: msgBeforeLeave.messageId })).json();
+    assert.equal(cancelledReceipt.deliveries[0].state, 'failed');
+    assert.match(cancelledReceipt.deliveries[0].error, /deprovisioned/);
+
+    // Second deprovision is idempotent
+    const depAgain = await (await deprovision({ ioChatId: 'chat-seat-perf' })).json();
+    assert.equal(depAgain.deprovisioned, false);
+    assert.equal(depAgain.alreadyDeprovisioned, true);
+
+    // 6. Auth & Origin guards on provision/deprovision
+    assert.equal((await fetch(`${baseUrl}/api/sessions/provision`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ioChatId: 'x', handle: 'x', description: 'x' }),
+    })).status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/sessions/deprovision`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders, origin: 'https://evil.example' },
+      body: JSON.stringify({ ioChatId: 'x' }),
+    })).status, 403);
+    assert.equal((await deprovision({})).status, 400);
+    assert.equal((await rpc('register', { vendor: 'codex', nativeId: 'brand-new-no-handle' }, { description: 'Missing handle' })).status, 400);
+  });
 });

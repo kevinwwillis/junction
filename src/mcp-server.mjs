@@ -34,7 +34,7 @@ export const JUNCTION_V2_TOOLS = [
     {
       handle: {
         type: 'string',
-        description: 'Lowercase <domain>-<role> slug naming your ROLE, not a bare repo name (e.g. "api-manager", "frontend-manager", "junction-manager" — never bare "my-repo"). Must match ^[a-z][a-z0-9-]{0,49}$.',
+        description: 'Lowercase <domain>-<role> slug naming your ROLE, not a bare repo name (e.g. "api-manager", "frontend-manager", "junction-manager" — never bare "my-repo"). Must match ^[a-z][a-z0-9-]{0,49}$. Required on initial registration; optional when updating your already-registered session (e.g. refreshing your description).',
       },
       displayName: {
         type: 'string',
@@ -42,7 +42,7 @@ export const JUNCTION_V2_TOOLS = [
       },
       description: {
         type: 'string',
-        description: 'Required on initial registration (1-2 sentences written for OTHER agents). Pattern: "Manages <ongoing systems/repos/decisions>. Contact me for <concrete requests>." Preserved automatically on partial re-register.',
+        description: 'Required on initial registration (1-2 sentences written for OTHER agents). Pattern: "Manages <ongoing systems/repos/decisions>. Contact me for <concrete requests>." Preserved automatically on partial re-register; passing description updates descriptionUpdatedAt and marks it agent-authored.',
       },
       tags: {
         type: 'array',
@@ -73,8 +73,7 @@ export const JUNCTION_V2_TOOLS = [
         type: 'boolean',
         description: 'Optional opt-in open-intake flag (default false, preserved on partial re-register). When true, unregistered sessions (e.g. ad-hoc chats or subagents) may send direct messages to your handle in space "general" without registering a Phonebook handle, and you can replyTo wake them back ephemerally.',
       },
-    },
-    ['handle']
+    }
   ),
   toolDef(
     'unregister',
