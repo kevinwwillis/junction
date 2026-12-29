@@ -59,6 +59,26 @@ const STATUS_SORT_RANK = {
   deregistered: 3,
 };
 
+function parseEvidenceJson(raw) {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function isDeliveryDeferred(d, parsedEvidence = null) {
+  if (d.state === 'deferred') return true;
+  if (d.wake === 0 && d.state === 'delivered') {
+    if (parsedEvidence && typeof parsedEvidence.deferred === 'boolean') {
+      return parsedEvidence.deferred;
+    }
+    return true;
+  }
+  return false;
+}
+
 const ALLOWED_LIVENESS_META_KEYS = new Set(['confirmedStandaloneOpencode', 'ioGateway', 'codexApp', 'ioChatId']);
 const ROUTE_META_KEYS = [
   'recordsDir', 'appDataDir', 'ioGateway', 'codexApp', 'claudeDesktop',
@@ -2744,25 +2764,28 @@ export class JunctionStore {
       broadcast: Boolean(message.broadcast),
       wake: message.wake !== 0,
       createdAt: message.created_at,
-      deliveries: deliveries.map((d) => ({
-        deliveryId: d.id,
-        recipient: d.recipient_handle,
-        recipientSessionKey: d.recipient_session_key,
-        vendor: d.vendor,
-        routeKind: d.route_kind,
-        wake: d.wake !== 0,
-        deferred: Boolean(d.state === 'deferred' || (d.wake === 0 && d.state === 'delivered')),
-        state: d.state,
-        attempt: d.attempt,
-        evidence: d.evidence ? JSON.parse(d.evidence) : null,
-        error: d.error,
-        queuedAt: d.created_at,
-        sentAt: d.sent_at ?? null,
-        deliveredAt: d.delivered_at ?? null,
-        readAt: d.read_at ?? null,
-        ackedAt: d.acked_at ?? null,
-        updatedAt: d.updated_at,
-      })),
+      deliveries: deliveries.map((d) => {
+        const evidence = parseEvidenceJson(d.evidence);
+        return {
+          deliveryId: d.id,
+          recipient: d.recipient_handle,
+          recipientSessionKey: d.recipient_session_key,
+          vendor: d.vendor,
+          routeKind: d.route_kind,
+          wake: d.wake !== 0,
+          deferred: isDeliveryDeferred(d, evidence),
+          state: d.state,
+          attempt: d.attempt,
+          evidence,
+          error: d.error,
+          queuedAt: d.created_at,
+          sentAt: d.sent_at ?? null,
+          deliveredAt: d.delivered_at ?? null,
+          readAt: d.read_at ?? null,
+          ackedAt: d.acked_at ?? null,
+          updatedAt: d.updated_at,
+        };
+      }),
     };
   }
 
@@ -2796,7 +2819,7 @@ export class JunctionStore {
 
     const deliveryRows = this.db.prepare(`
       SELECT id, message_id, recipient_handle, recipient_session_key, vendor, route_kind,
-             wake, state, attempt, created_at, sent_at, delivered_at, read_at, acked_at, updated_at
+             wake, state, attempt, evidence, created_at, sent_at, delivered_at, read_at, acked_at, updated_at
       FROM deliveries
       WHERE message_id IN (${placeholders})
       ORDER BY message_id ASC, recipient_handle ASC, id ASC
@@ -2809,6 +2832,7 @@ export class JunctionStore {
         list = [];
         deliveriesByMessage.set(d.message_id, list);
       }
+      const parsedEvidence = parseEvidenceJson(d.evidence);
       list.push({
         deliveryId: d.id,
         recipient: d.recipient_handle,
@@ -2816,7 +2840,7 @@ export class JunctionStore {
         vendor: d.vendor,
         routeKind: d.route_kind,
         wake: d.wake !== 0,
-        deferred: Boolean(d.state === 'deferred' || (d.wake === 0 && d.state === 'delivered')),
+        deferred: isDeliveryDeferred(d, parsedEvidence),
         state: d.state,
         attempt: d.attempt,
         queuedAt: d.created_at,
@@ -3244,15 +3268,10 @@ export class JunctionStore {
   // --- Team Board & Outside-Comms Loopback APIs ---
 
   #formatSafeDelivery(d) {
-    let wakeDisposition = null;
-    if (d.evidence) {
-      try {
-        const parsed = JSON.parse(d.evidence);
-        if (typeof parsed?.wakeDisposition === 'string' && parsed.wakeDisposition) {
-          wakeDisposition = parsed.wakeDisposition;
-        }
-      } catch { /* ignore */ }
-    }
+    const parsed = parseEvidenceJson(d.evidence);
+    const wakeDisposition = typeof parsed?.wakeDisposition === 'string' && parsed.wakeDisposition
+      ? parsed.wakeDisposition
+      : null;
     return {
       deliveryId: d.id,
       recipient: d.recipient_handle,
@@ -3260,7 +3279,7 @@ export class JunctionStore {
       vendor: d.vendor,
       routeKind: d.route_kind,
       wake: d.wake !== 0,
-      deferred: Boolean(d.state === 'deferred' || (d.wake === 0 && d.state === 'delivered')),
+      deferred: isDeliveryDeferred(d, parsed),
       state: d.state,
       attempt: d.attempt,
       ...(wakeDisposition ? { wakeDisposition } : {}),

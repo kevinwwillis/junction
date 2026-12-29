@@ -178,7 +178,7 @@ export class PushDispatcher {
             gatewayUrl: res.gatewayUrl,
             lane: byChatId ? 'io' : lane,
             inputSeq: res.inputSeq ?? null,
-            ...(res.deferred ? { deferred: true } : {}),
+            ...(res.deferred ? { deferred: true } : (wake === false ? { deferred: false } : {})),
             ...(typeof res.queuedCount === 'number' ? { queuedCount: res.queuedCount } : {}),
             ...(res.wakeDisposition ? { wakeDisposition: res.wakeDisposition } : {}),
           },

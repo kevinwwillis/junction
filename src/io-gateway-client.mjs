@@ -172,10 +172,13 @@ export function resolveIoGatewayTarget({ gatewayUrl = null, url = null, socketPa
  *
  * When `wake === false`, probes `notify/capabilities` over the same WebSocket
  * first and fails closed (`status: 'unsupported'`) unless the gateway explicitly
- * advertises `capabilities.silentNotify === true`.
+ * advertises `capabilities.silentNotify === true`. The gateway replies with
+ * either `deferred: true` (queued until the next real turn) or
+ * `deferred: false` + numeric `inputSeq` (joined an already-running real turn).
  *
  * Returns:
- *   { status: 'delivered', inputSeq, deferred, queuedCount?, gatewayUrl }
+ *   { status: 'delivered', inputSeq, deferred, queuedCount?, wakeDisposition?, gatewayUrl }
+ *   { status: 'held', reason, wakeDisposition?, gatewayUrl }
  *   { status: 'not_found', gatewayUrl }     // 404: this gateway does not own (lane, nativeId)
  *   { status: 'unsupported', reason, gatewayUrl } // wake:false refused fail-closed by older gateway
  *   { status: 'error', reason, gatewayUrl, authError? } // network/auth/protocol failure
@@ -416,10 +419,18 @@ export async function sendIoGatewayNotify({
             ...(wakeDisposition ? { wakeDisposition } : {}),
             gatewayUrl: target.url,
           });
+        } else if (msg.result?.deferred === false && typeof msg.result?.inputSeq === 'number') {
+          finish({
+            status: 'delivered',
+            deferred: false,
+            inputSeq: msg.result.inputSeq,
+            ...(wakeDisposition ? { wakeDisposition } : {}),
+            gatewayUrl: target.url,
+          });
         } else {
           finish({
             status: 'unsupported',
-            reason: 'IO gateway silent notify reply missing deferred: true',
+            reason: 'IO gateway silent notify reply missing valid deferred boolean (or inputSeq when deferred: false)',
             gatewayUrl: target.url,
           });
         }

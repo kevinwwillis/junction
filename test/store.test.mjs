@@ -47,6 +47,28 @@ describe('formatWakePayload', () => {
     assert.ok(out.includes(`Long message (${longText.length} chars)`));
     assert.ok(out.includes('read_messages(messageId="m-2")'));
     assert.ok(out.length < 600);
+
+    const silentShort = formatWakePayload({
+      messageId: 'm-3',
+      deliveryId: 'd-3',
+      senderHandle: 'gamma',
+      space: 'general',
+      text: 'Short silent note',
+      wake: false,
+    });
+    assert.ok(silentShort.includes('Silent note (no wake) — '));
+    assert.equal(silentShort.includes('deferred until this turn'), false);
+
+    const silentLong = formatWakePayload({
+      messageId: 'm-4',
+      deliveryId: 'd-4',
+      senderHandle: 'gamma',
+      space: 'general',
+      text: longText,
+      wake: false,
+    });
+    assert.ok(silentLong.includes('(Silent note (no wake).)'));
+    assert.equal(silentLong.includes('deferred until this turn'), false);
   });
 });
 
@@ -683,7 +705,7 @@ describe('JunctionStore', () => {
       const ioClaimed = store.claimDeliveries({ routeKinds: ['push-io-claude'], owner: 'dispatcher', limit: 5 });
       assert.equal(ioClaimed.length, 1);
       assert.equal(ioClaimed[0].wake, false);
-      assert.ok(ioClaimed[0].wakeText.includes('Silent note (deferred until this turn)'));
+      assert.ok(ioClaimed[0].wakeText.includes('Silent note (no wake) — '));
 
       // Takeover onto a non-IO session preserves wake: false and parks transferred silent delivery as 'deferred' (no wake!)
       store.completeLease(ioClaimed[0].deliveryId, ioClaimed[0].leaseId, { outcome: 'deferred', error: 'Test parked' });

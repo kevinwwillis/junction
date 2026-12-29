@@ -829,4 +829,109 @@ describe('PushDispatcher (IO Prod + Standalone OpenCode)', () => {
     assert.equal(missDel.state, 'failed');
     assert.match(missDel.error, /404/);
   });
+
+  it('handles silent input/notify joining a running turn (deferred: false + inputSeq) and stays fail-closed on invalid replies', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'junction-push-silent-join-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    const sockPath = join(dir, 'notify.sock');
+    let nextReply = null;
+    const server = createServer();
+    const wss = new WebSocketServer({ server });
+    wss.on('connection', (ws) => {
+      ws.on('message', (buf) => {
+        const msg = JSON.parse(buf.toString('utf8'));
+        if (msg.method === 'notify/capabilities') {
+          ws.send(JSON.stringify({ id: msg.id, result: { ok: true, capabilities: { silentNotify: true } } }));
+          return;
+        }
+        if (msg.method === 'input/notify') {
+          ws.send(JSON.stringify({ id: msg.id, result: nextReply }));
+        }
+      });
+    });
+    await new Promise((resolve) => server.listen(sockPath, resolve));
+    cleanups.push(async () => {
+      wss.close();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    const store = new JunctionStore(join(dir, 'junction.db'));
+    cleanups.push(() => store.close());
+
+    const sender = { vendor: 'antigravity', nativeId: 'aaaa1111-1111-4111-8111-111111111111', meta: { ioGateway: true } };
+    const peer = { vendor: 'claude-code', nativeId: 'bbbb2222-2222-4222-8222-222222222222', meta: { ioGateway: true } };
+    store.register(sender, { handle: 'join-sender', description: 'Sender.' });
+    store.register(peer, { handle: 'join-peer', description: 'Running IO peer.' });
+    store.syncSpaceMembers('team-join', {
+      name: 'Join Team',
+      teamRunId: 'run-join',
+      defaultWake: false,
+      members: [`antigravity:${sender.nativeId}`, `claude-code:${peer.nativeId}`],
+    });
+
+    const dispatcher = new PushDispatcher(store, { ioGateways: [{ socketPath: sockPath }] });
+
+    // 1. Joined running turn: deferred: false + numeric inputSeq -> delivered with deferred: false across all receipt surfaces
+    nextReply = { sessionId: 'chat-join', inputSeq: 42, deferred: false, wakeDisposition: 'joined_turn' };
+    const joinedMsg = store.sendMessage(sender, { space: 'team-join', recipients: ['join-peer'], wake: false, text: 'Join active turn' });
+    await dispatcher.pump();
+
+    const joinedReceipt = store.readReceipt(sender, { messageId: joinedMsg.messageId }).deliveries[0];
+    assert.equal(joinedReceipt.state, 'delivered');
+    assert.equal(joinedReceipt.wake, false);
+    assert.equal(joinedReceipt.deferred, false);
+    assert.equal(joinedReceipt.evidence.deferred, false);
+    assert.equal(joinedReceipt.evidence.inputSeq, 42);
+    assert.equal(joinedReceipt.evidence.wakeDisposition, 'joined_turn');
+
+    const joinedBatch = store.getReceiptsBatch([joinedMsg.messageId]).receipts[joinedMsg.messageId].deliveries[0];
+    assert.equal(joinedBatch.state, 'delivered');
+    assert.equal(joinedBatch.wake, false);
+    assert.equal(joinedBatch.deferred, false);
+    assert.equal('evidence' in joinedBatch, false);
+
+    const teamPage = store.getSpaceMessages('team-join', { limit: 10 });
+    const teamDel = teamPage.messages.find((m) => m.messageId === joinedMsg.messageId).deliveries[0];
+    assert.equal(teamDel.state, 'delivered');
+    assert.equal(teamDel.deferred, false);
+    assert.equal(teamDel.wakeDisposition, 'joined_turn');
+
+    // 2. Deferred reply omitting optional inputSeq still records delivered + deferred: true
+    nextReply = { sessionId: 'chat-join', deferred: true, queuedCount: 2, wakeDisposition: 'deferred' };
+    const deferredMsg = store.sendMessage(sender, { space: 'team-join', recipients: ['join-peer'], wake: false, text: 'Idle defer' });
+    await dispatcher.pump();
+    const deferredDel = store.readReceipt(sender, { messageId: deferredMsg.messageId }).deliveries[0];
+    assert.equal(deferredDel.state, 'delivered');
+    assert.equal(deferredDel.deferred, true);
+    assert.equal(deferredDel.evidence.deferred, true);
+    assert.equal(deferredDel.evidence.inputSeq, null);
+    assert.equal(deferredDel.evidence.queuedCount, 2);
+    assert.equal(store.getReceiptsBatch([deferredMsg.messageId]).receipts[deferredMsg.messageId].deliveries[0].deferred, true);
+
+    // 3. Fail-closed: deferred: false without numeric inputSeq -> unsupported -> parked as state: 'deferred'
+    nextReply = { sessionId: 'chat-join', deferred: false };
+    const badNoSeq = store.sendMessage(sender, { recipients: ['join-peer'], wake: false, text: 'Bad missing inputSeq' });
+    await dispatcher.pump();
+    const badNoSeqDel = store.readReceipt(sender, { messageId: badNoSeq.messageId }).deliveries[0];
+    assert.equal(badNoSeqDel.state, 'deferred');
+    assert.equal(badNoSeqDel.deferred, true);
+    assert.match(badNoSeqDel.error, /deferred boolean/);
+
+    // 4. Fail-closed: missing deferred boolean altogether -> unsupported -> parked as state: 'deferred'
+    nextReply = { sessionId: 'chat-join', inputSeq: 77 };
+    const badNoFlag = store.sendMessage(sender, { recipients: ['join-peer'], wake: false, text: 'Bad missing deferred flag' });
+    await dispatcher.pump();
+    const badNoFlagDel = store.readReceipt(sender, { messageId: badNoFlag.messageId }).deliveries[0];
+    assert.equal(badNoFlagDel.state, 'deferred');
+    assert.equal(badNoFlagDel.deferred, true);
+
+    // 5. Fail-closed: non-boolean deferred ('false') -> unsupported -> parked as state: 'deferred'
+    nextReply = { sessionId: 'chat-join', inputSeq: 78, deferred: 'false' };
+    const badStringFlag = store.sendMessage(sender, { recipients: ['join-peer'], wake: false, text: 'Bad string deferred flag' });
+    await dispatcher.pump();
+    const badStringDel = store.readReceipt(sender, { messageId: badStringFlag.messageId }).deliveries[0];
+    assert.equal(badStringDel.state, 'deferred');
+    assert.equal(badStringDel.deferred, true);
+  });
 });

@@ -35,7 +35,7 @@ export function formatWakePayload({
   const replyLine = replyTo ? `\nReply-To: ${replyTo}` : '';
   const senderInfo = formatUnregisteredSenderNote(senderMeta);
   const senderLine = senderInfo ? `\nSender-Info: ${senderInfo.note}` : '';
-  const silentPrefix = wake === false ? 'Silent note (deferred until this turn) — ' : '';
+  const silentPrefix = wake === false ? 'Silent note (no wake) — ' : '';
   const ephemeralReplyHint = senderInfo
     ? (senderInfo.stateLabel === 'displaced'
         ? 'Sender has no active handle (displaced); replyTo wakes them directly without registering them.'
@@ -54,7 +54,7 @@ export function formatWakePayload({
     ? `${singleLine.slice(0, PREVIEW_CHAR_LIMIT)}...`
     : singleLine;
   const doorbellNotes = [];
-  if (wake === false) doorbellNotes.push('Silent note, deferred until this turn.');
+  if (wake === false) doorbellNotes.push('Silent note (no wake).');
   if (ephemeralReplyHint) doorbellNotes.push(ephemeralReplyHint);
   const doorbellFooter = doorbellNotes.length > 0 ? ` (${doorbellNotes.join(' ')})` : '';
 
