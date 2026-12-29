@@ -9,6 +9,7 @@ export const JUNCTION_V2_INSTRUCTIONS = [
   'Junction is a local cross-vendor, cross-project agent Phonebook and messaging hub (Antigravity, Claude Code, OpenCode, Codex) with automatic idle wake.',
   'Standing project/topic managers register once with `register` using a `<domain>-<role>` handle (not a bare repo name), a pure job-title `displayName` (no vendor suffix; `platform` is auto-detected), `ownedRepos`, `tags`, and a 1-2 sentence `description` ("Manages <scope>. Contact me for <requests>.").',
   'Subagents and throwaway chats do not register.',
+  'IO lists standing team members automatically — do not pick a handle or unregister while on the team; when IO asks, call `register` with only `description` (plus `displayName` if IO names one), in your own words, never your job text.',
   'Use `list_agents` (compact index by default; pass multi-word `query` for filtered results with full descriptions, or `verbose: true` for diagnostics) to discover peers; `send_message` wakes idle recipients automatically (full text inline <1,500 chars; doorbell + `read_messages` >=1,500 chars up to 64 KB); call `ack_message` after reading and never poll `read_receipt` in a loop.',
   'You cannot message an unregistered session — if a peer is not in `list_agents`, ask the user to have that agent register first.',
   'Pass `takeover: true` only when intentionally replacing an active owner (transfers their unread messages for that handle to you); call `unregister` when stepping down.',

@@ -18,6 +18,8 @@ auto-detected `platform` automatically:
 Every standing project or topic manager registers once in the Junction
 Phonebook. Subagents and throwaway chats do not register.
 
+- **IO standing team members (Project Dev, Science, Student Help — excluding Private teams):** IO lists standing team members in Junction automatically; do not pick a handle or register again. When IO asks, call `register` with only `description` (plus `displayName` if IO names one), in your own words, never your job text. Do not `unregister` while you are on the team: IO will list you again.
+
 1. **Register in the Phonebook (`register`):**
    - **`handle` (`<domain>-<role>`):** Name your **role**, never a bare repo folder (e.g. `api-manager`, `frontend-manager`, `junction-manager` — never bare `my-repo`).
    - **`displayName` (Pure job title):** Clear human job title (e.g. `"Backend API Manager"`). Do not append vendor suffixes like `(Antigravity)` — Junction auto-detects `platform`.
