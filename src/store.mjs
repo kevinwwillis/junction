@@ -1039,7 +1039,7 @@ export class JunctionStore {
    */
   provisionSession(args = {}) {
     requirePlainObject(args, [
-      'ioChatId', 'vendor', 'nativeId', 'handle', 'displayName', 'description',
+      'ioChatId', 'vendor', 'nativeId', 'handle', 'displayName', 'updateDisplayName', 'description',
       'tags', 'ownedRepos', 'spaces', 'allowUnregisteredSenders',
       'teamRunId', 'workerId', 'sessionTitle', 'meta',
     ]);
@@ -1062,6 +1062,10 @@ export class JunctionStore {
     const requestedDisplayName = args.displayName !== undefined
       ? requireString(args.displayName, 'displayName', { min: 1, max: 120 })
       : null;
+    const updateDisplayName = requireOptionalBoolean(args.updateDisplayName, false, 'updateDisplayName');
+    if (updateDisplayName) {
+      requireThat(requestedDisplayName !== null, 'displayName is required when updateDisplayName is true');
+    }
     const requestedDescription = args.description !== undefined
       ? requireString(args.description, 'description', { min: 1, max: 500 })
       : null;
@@ -1142,6 +1146,10 @@ export class JunctionStore {
         };
         const nextPlatform = mergePlatform(existing.vendor, nextMeta, existing.platform);
         const nextTitle = requestedTitle || existing.session_title || null;
+        const nextDisplayName = (updateDisplayName && requestedDisplayName !== null)
+          ? requestedDisplayName
+          : existing.display_name;
+        const displayNameUpdated = nextDisplayName !== existing.display_name;
         const existingDescSource = existing.description_source || 'agent';
         const nextDescription = (existingDescSource === 'placeholder' && requestedDescription !== null)
           ? requestedDescription
@@ -1161,10 +1169,11 @@ export class JunctionStore {
         const nextRouteKind = initialRouteKind(existing.vendor, nextMeta);
         this.db.prepare(`
           UPDATE sessions
-          SET description = ?, tags_json = ?, owned_repos_json = ?,
+          SET display_name = ?, description = ?, tags_json = ?, owned_repos_json = ?,
               platform = ?, session_title = ?, meta = ?
           WHERE session_key = ?
         `).run(
+          nextDisplayName,
           nextDescription,
           JSON.stringify(mergedTags),
           JSON.stringify(mergedRepos),
@@ -1196,6 +1205,7 @@ export class JunctionStore {
           created: false,
           existingKey: existing.session_key,
           handle: existing.handle,
+          displayNameUpdated,
           needsRebind,
           rebindMeta,
           rerouted,
@@ -1280,6 +1290,7 @@ export class JunctionStore {
         provisioned: true,
         alreadyRegistered: false,
         rebound: false,
+        displayNameUpdated: false,
         handle: outcome.handle,
         sessionKey: outcome.sessionKey,
         agent: this.#sessionRow(outcome.sessionKey),
@@ -1300,6 +1311,7 @@ export class JunctionStore {
         provisioned: false,
         alreadyRegistered: true,
         rebound: rebound.rebound,
+        displayNameUpdated: outcome.displayNameUpdated,
         handle: outcome.handle,
         sessionKey: targetSessionKey,
         agent: rebound.agent || this.#sessionRow(targetSessionKey),
@@ -1313,6 +1325,7 @@ export class JunctionStore {
       provisioned: false,
       alreadyRegistered: true,
       rebound: false,
+      displayNameUpdated: outcome.displayNameUpdated,
       handle: outcome.handle,
       sessionKey: outcome.existingKey,
       agent: this.#sessionRow(outcome.existingKey),

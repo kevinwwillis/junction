@@ -304,7 +304,7 @@ export function createJunctionHttpServer(store, {
 
       if (req.method === 'POST' && path === '/api/sessions/provision') {
         const body = requirePlainObject(await readJsonBody(req), [
-          'ioChatId', 'vendor', 'nativeId', 'handle', 'displayName', 'description',
+          'ioChatId', 'vendor', 'nativeId', 'handle', 'displayName', 'updateDisplayName', 'description',
           'tags', 'ownedRepos', 'spaces', 'allowUnregisteredSenders',
           'teamRunId', 'workerId', 'sessionTitle', 'meta',
         ]);
@@ -313,6 +313,7 @@ export function createJunctionHttpServer(store, {
           event: 'session.provision',
           provisioned: result.provisioned,
           alreadyRegistered: result.alreadyRegistered,
+          displayNameUpdated: result.displayNameUpdated,
           handle: result.handle || null,
           durationMs: Math.round(performance.now() - started),
         });

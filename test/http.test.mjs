@@ -570,10 +570,11 @@ describe('Junction v2 HTTP server', () => {
     assert.equal(receiptAfterTurn1.deliveries[0].recipientSessionKey, `claude-code:${seatClaude.nativeId}`);
     assert.equal(receiptAfterTurn1.deliveries[0].routeKind, 'push-io-claude');
 
-    // Re-provisioning an already-registered agent-authored member must NEVER rename handle, overwrite description, or downgrade to io:<chatId>
+    // Re-provisioning an already-registered agent-authored member must NEVER rename handle, overwrite description, overwrite displayName by default, or downgrade to io:<chatId>
     const pExistingRes = await provision({
       ioChatId: 'chat-seat-perf',
       handle: 'would-rename',
+      displayName: 'Should NOT overwrite without opt-in',
       description: 'Should NOT overwrite agent description.',
       tags: ['perf', 'extra-tag'],
       teamRunId: 'run-io-team',
@@ -583,12 +584,70 @@ describe('Junction v2 HTTP server', () => {
     const pExisting = await pExistingRes.json();
     assert.equal(pExisting.provisioned, false);
     assert.equal(pExisting.alreadyRegistered, true);
+    assert.equal(pExisting.displayNameUpdated, false);
     assert.equal(pExisting.handle, 'io-perf');
+    assert.equal(pExisting.agent.displayName, 'IO Performance');
     assert.equal(pExisting.sessionKey, `claude-code:${seatClaude.nativeId}`);
     assert.equal(pExisting.agent.descriptionSource, 'agent');
     assert.equal(pExisting.agent.description, 'Profiles IO latency, startup speed, and memory regressions. Contact me for perf audits.');
     assert.equal(pExisting.agent.descriptionUpdatedAt, r1.agent.descriptionUpdatedAt);
     assert.ok(pExisting.agent.tags.includes('extra-tag'));
+
+    // Opt-in updateDisplayName: true updates displayName in-place without waking or modifying handle/description/status/lastSeenAt/deliveries
+    let changeEventsOnRename = 0;
+    const onRenameChange = () => { changeEventsOnRename += 1; };
+    store.events.on('change', onRenameChange);
+    try {
+      const pRenameRes = await provision({
+        ioChatId: 'chat-seat-perf',
+        handle: 'would-still-not-rename-handle',
+        displayName: 'IO Core — Perf Specialist',
+        updateDisplayName: true,
+        description: 'Should STILL NOT overwrite agent description.',
+      });
+      assert.equal(pRenameRes.status, 200);
+      const pRename = await pRenameRes.json();
+      assert.equal(pRename.provisioned, false);
+      assert.equal(pRename.alreadyRegistered, true);
+      assert.equal(pRename.rebound, false);
+      assert.equal(pRename.displayNameUpdated, true);
+      assert.equal(pRename.handle, 'io-perf');
+      assert.equal(pRename.agent.displayName, 'IO Core — Perf Specialist');
+      assert.equal(pRename.agent.description, 'Profiles IO latency, startup speed, and memory regressions. Contact me for perf audits.');
+      assert.equal(pRename.agent.descriptionSource, 'agent');
+      assert.equal(pRename.agent.descriptionUpdatedAt, r1.agent.descriptionUpdatedAt);
+      assert.equal(pRename.agent.status, pExisting.agent.status);
+      assert.equal(pRename.agent.lastSeenAt, pExisting.agent.lastSeenAt);
+      assert.equal(changeEventsOnRename, 0);
+
+      // Repeating updateDisplayName: true with identical displayName is idempotent (displayNameUpdated: false)
+      const pRenameAgainRes = await provision({
+        ioChatId: 'chat-seat-perf',
+        displayName: 'IO Core — Perf Specialist',
+        updateDisplayName: true,
+      });
+      assert.equal(pRenameAgainRes.status, 200);
+      const pRenameAgain = await pRenameAgainRes.json();
+      assert.equal(pRenameAgain.displayNameUpdated, false);
+      assert.equal(pRenameAgain.agent.displayName, 'IO Core — Perf Specialist');
+      assert.equal(changeEventsOnRename, 0);
+    } finally {
+      store.events.off('change', onRenameChange);
+    }
+
+    // Queued unread message from before rename remained intact and unmodified
+    const receiptAfterRename = await (await rpc('read_receipt', peer, { messageId: msgBeforeTurn1.messageId })).json();
+    assert.equal(receiptAfterRename.deliveries[0].state, 'queued');
+    assert.equal(receiptAfterRename.deliveries[0].recipientSessionKey, `claude-code:${seatClaude.nativeId}`);
+
+    // list_agents query matches updated displayName immediately
+    const renamedSearch = await (await fetch(`${baseUrl}/api/agents?query=${encodeURIComponent('IO Core Perf')}`, { headers: authHeaders })).json();
+    assert.equal(renamedSearch.agents.some((a) => a.handle === 'io-perf' && a.displayName === 'IO Core — Perf Specialist'), true);
+
+    // Validation: updateDisplayName requires boolean and non-empty displayName when true
+    assert.equal((await provision({ ioChatId: 'chat-seat-perf', updateDisplayName: true })).status, 400);
+    assert.equal((await provision({ ioChatId: 'chat-seat-perf', displayName: '   ', updateDisplayName: true })).status, 400);
+    assert.equal((await provision({ ioChatId: 'chat-seat-perf', displayName: 'Valid', updateDisplayName: 'true' })).status, 400);
 
     // Re-provisioning a materialized session with explicit vendor: 'io' must NOT downgrade it back to io:<chatId>
     const pExplicitIoRes = await provision({
@@ -622,24 +681,36 @@ describe('Junction v2 HTTP server', () => {
     });
     assert.equal(collisionRes.status, 409);
 
-    // 4. Provisioning an unopened seat then materializing it explicitly via provision(vendor, nativeId)
-    await provision({
+    // 4. Provisioning an unopened seat then materializing it explicitly via provision(vendor, nativeId) with updateDisplayName: true
+    const pMatCreateRes = await provision({
       ioChatId: 'chat-materialize',
       handle: 'sttc-ras',
+      displayName: 'STTC Old — RAS',
+      updateDisplayName: true,
       description: 'RAS on the STTC team in IO (description not yet written by member).',
       teamRunId: 'run-sttc',
       workerId: 'worker-ras',
     });
+    assert.equal(pMatCreateRes.status, 200);
+    const pMatCreate = await pMatCreateRes.json();
+    assert.equal(pMatCreate.provisioned, true);
+    assert.equal(pMatCreate.displayNameUpdated, false);
+    assert.equal(pMatCreate.agent.displayName, 'STTC Old — RAS');
+
     const matRes = await provision({
       ioChatId: 'chat-materialize',
       vendor: 'antigravity',
       nativeId: '22222222-2222-4222-8222-222222222222',
+      displayName: 'STTC Renamed — RAS',
+      updateDisplayName: true,
       teamRunId: 'run-sttc',
       workerId: 'worker-ras',
     });
     assert.equal(matRes.status, 200);
     const mat = await matRes.json();
     assert.equal(mat.rebound, true);
+    assert.equal(mat.displayNameUpdated, true);
+    assert.equal(mat.agent.displayName, 'STTC Renamed — RAS');
     assert.equal(mat.sessionKey, 'antigravity:22222222-2222-4222-8222-222222222222');
     assert.equal(mat.agent.descriptionSource, 'placeholder');
     assert.equal(mat.agent.descriptionUpdatedAt, null);
