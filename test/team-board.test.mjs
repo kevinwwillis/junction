@@ -505,6 +505,139 @@ describe('Standing Team Board on Junction (TASK-057 / IO TASK-1786.02 & .04)', (
     assert.equal((await fetch(`${baseUrl}/api/events`, { headers: { ...authHeaders, origin: 'https://evil.example' } })).status, 403);
   });
 
+  it('exposes sanitized failure reason (error) on failed deliveries in POST /api/messages/query, GET /api/spaces/:spaceId/messages, and SSE events', async () => {
+    const { baseUrl, authHeaders, store } = await startServer();
+    const jsonHeaders = { 'content-type': 'application/json', ...authHeaders };
+
+    const lead = { vendor: 'antigravity', nativeId: '11111111-1111-4111-8111-111111111111', meta: { ioGateway: true, ioChatId: 'chat-err-lead' } };
+    const peer = { vendor: 'codex', nativeId: '22222222-2222-4222-8222-222222222222', meta: { ioGateway: true, ioChatId: 'chat-err-peer' } };
+    store.register(lead, { handle: 'err-lead', description: 'Team lead.' });
+    store.register(peer, { handle: 'err-peer', description: 'Outside peer.' });
+    store.syncSpaceMembers('team-err', {
+      name: 'Err Team',
+      teamRunId: 'run-err',
+      members: [`antigravity:${lead.nativeId}`, `codex:${peer.nativeId}`],
+    });
+
+    // Subscribe to SSE for team-err so we also verify failed delivery SSE events carry sanitized error
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/events?spaces=team-err`, {
+      headers: authHeaders,
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    const sseEvents = [];
+    const pump = (async () => {
+      let buf = '';
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split('\n\n');
+          buf = frames.pop() || '';
+          for (const frame of frames) {
+            const dataLine = frame.split('\n').find((l) => l.startsWith('data: '));
+            if (dataLine) sseEvents.push(JSON.parse(dataLine.slice(6)));
+          }
+        }
+      } catch {
+        // aborted
+      }
+    })();
+
+    // 1. Outside DM that fails with raw error containing Unix/tilde/Windows paths + newlines
+    const failedOutside = store.sendMessage(lead, { recipients: ['err-peer'], text: 'Outside message that fails' });
+    const [claimed1] = store.claimDeliveries({ routeKinds: ['push-io-codex'], owner: 'test', limit: 1 });
+    assert.equal(claimed1.messageId, failedOutside.messageId);
+    store.completeLease(claimed1.deliveryId, claimed1.leaseId, {
+      outcome: 'failed',
+      error: "connect ENOENT ws+unix:/run/user/1000/io/production/notify.sock:/\nopen '/home/kevin/.local/state/junction/junction.db' and ~/.config/junction/config.json and C:\\Users\\kevin\\secret.txt (HTTP 503 via input/notify)",
+      incrementAttempt: true,
+    });
+
+    // 2. Outside DM that had a transitional retry/sent error, then gets acknowledged — must return error: null
+    const ackedOutside = store.sendMessage(lead, { recipients: ['err-peer'], text: 'Outside message that recovers' });
+    const [claimed2] = store.claimDeliveries({ routeKinds: ['push-io-codex'], owner: 'test', limit: 1 });
+    assert.equal(claimed2.messageId, ackedOutside.messageId);
+    store.completeLease(claimed2.deliveryId, claimed2.leaseId, {
+      outcome: 'sent',
+      error: 'Sent to Codex; awaiting confirmation',
+    });
+    store.ackMessage(peer, { messageId: ackedOutside.messageId });
+
+    // 3. Outside DM with >500 char failure reason is capped cleanly at 500 chars with ellipsis
+    const longErrMsg = store.sendMessage(lead, { recipients: ['err-peer'], text: 'Long error message' });
+    const [claimed3] = store.claimDeliveries({ routeKinds: ['push-io-codex'], owner: 'test', limit: 1 });
+    store.completeLease(claimed3.deliveryId, claimed3.leaseId, {
+      outcome: 'failed',
+      error: 'IO gateway returned 404: ' + 'x'.repeat(600),
+      incrementAttempt: true,
+    });
+
+    // 4. Team-space message whose delivery fails — verifies GET /api/spaces/:spaceId/messages + SSE delivery event
+    const failedTeam = store.sendMessage(lead, { space: 'team-err', recipients: ['err-peer'], text: 'Team message that fails' });
+    const [claimed4] = store.claimDeliveries({ routeKinds: ['push-io-codex'], owner: 'test', limit: 1 });
+    assert.equal(claimed4.messageId, failedTeam.messageId);
+    store.completeLease(claimed4.deliveryId, claimed4.leaseId, {
+      outcome: 'failed',
+      error: 'IO gateway returned 404 for /run/user/1000/io/production/notify.sock',
+      incrementAttempt: true,
+    });
+
+    // Verify POST /api/messages/query
+    const qRes = await fetch(`${baseUrl}/api/messages/query`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ ioChatIds: ['chat-err-lead'], excludeSpaces: ['team-err'] }),
+    });
+    assert.equal(qRes.status, 200);
+    const qBody = await qRes.json();
+    assert.equal(qBody.messages.length, 3);
+
+    const dFailed = qBody.messages.find((m) => m.messageId === failedOutside.messageId).deliveries[0];
+    assert.equal(dFailed.state, 'failed');
+    assert.equal(typeof dFailed.error, 'string');
+    assert.ok(dFailed.error.includes('connect ENOENT ws+unix:<path>:/'));
+    assert.ok(dFailed.error.includes("open '<path>' and <path> and <path>"));
+    assert.ok(dFailed.error.includes('(HTTP 503 via input/notify)'));
+    assert.equal(dFailed.error.includes('/run/user/'), false);
+    assert.equal(dFailed.error.includes('/home/kevin/'), false);
+    assert.equal(dFailed.error.includes('~/.config/'), false);
+    assert.equal(dFailed.error.includes('C:\\Users\\'), false);
+    assert.equal(dFailed.error.includes('\n'), false);
+
+    const dAcked = qBody.messages.find((m) => m.messageId === ackedOutside.messageId).deliveries[0];
+    assert.equal(dAcked.state, 'acknowledged');
+    assert.equal(dAcked.error, null, 'Non-failed deliveries must return error: null even with prior transitional error');
+
+    const dLong = qBody.messages.find((m) => m.messageId === longErrMsg.messageId).deliveries[0];
+    assert.equal(dLong.state, 'failed');
+    assert.equal(dLong.error.length, 500);
+    assert.ok(dLong.error.endsWith('…'));
+
+    // Verify GET /api/spaces/:spaceId/messages
+    const spRes = await fetch(`${baseUrl}/api/spaces/team-err/messages`, { headers: authHeaders });
+    assert.equal(spRes.status, 200);
+    const spBody = await spRes.json();
+    const dTeamFailed = spBody.messages.find((m) => m.messageId === failedTeam.messageId).deliveries[0];
+    assert.equal(dTeamFailed.state, 'failed');
+    assert.equal(dTeamFailed.error, 'IO gateway returned 404 for <path>');
+
+    // Verify SSE delivery event carries sanitized error on failure
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && !sseEvents.some((e) => e.type === 'delivery' && e.messageId === failedTeam.messageId && e.state === 'failed')) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    sseAbort.abort();
+    await pump;
+    const failedEv = sseEvents.find((e) => e.type === 'delivery' && e.messageId === failedTeam.messageId && e.state === 'failed');
+    assert.ok(failedEv, 'Expected SSE delivery failed event');
+    assert.equal(failedEv.error, 'IO gateway returned 404 for <path>');
+  });
+
   it('closes server.close() cleanly without deadlocking while SSE /api/events clients are connected', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'junction-sse-close-'));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));

@@ -79,6 +79,20 @@ function isDeliveryDeferred(d, parsedEvidence = null) {
   return false;
 }
 
+const SAFE_ERROR_UNIX_PATH_RE = /(?<![A-Za-z0-9_.-])(?:~\/|\/(?:home|Users|run|tmp|var|etc|srv|opt|mnt|proc|root|usr|private)\/)[^\s'",):;\]}>]+/g;
+const SAFE_ERROR_WIN_PATH_RE = /(?<![A-Za-z0-9_.-])[A-Za-z]:\\[^\s'",):;\]}>]+/g;
+
+function sanitizeSafeDeliveryError(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    .replace(SAFE_ERROR_UNIX_PATH_RE, '<path>')
+    .replace(SAFE_ERROR_WIN_PATH_RE, '<path>')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  return cleaned.length > 500 ? `${cleaned.slice(0, 499)}…` : cleaned;
+}
+
 const ALLOWED_LIVENESS_META_KEYS = new Set(['confirmedStandaloneOpencode', 'ioGateway', 'codexApp', 'ioChatId']);
 const ROUTE_META_KEYS = [
   'recordsDir', 'appDataDir', 'ioGateway', 'codexApp', 'claudeDesktop',
@@ -3272,6 +3286,7 @@ export class JunctionStore {
     const wakeDisposition = typeof parsed?.wakeDisposition === 'string' && parsed.wakeDisposition
       ? parsed.wakeDisposition
       : null;
+    const error = d.state === 'failed' ? sanitizeSafeDeliveryError(d.error) : null;
     return {
       deliveryId: d.id,
       recipient: d.recipient_handle,
@@ -3282,6 +3297,7 @@ export class JunctionStore {
       deferred: isDeliveryDeferred(d, parsed),
       state: d.state,
       attempt: d.attempt,
+      error,
       ...(wakeDisposition ? { wakeDisposition } : {}),
       queuedAt: d.created_at,
       sentAt: d.sent_at ?? null,
@@ -4358,6 +4374,7 @@ export class JunctionStore {
         WHERE m.id = ?
       `).get(row.message_id);
 
+      const safeError = outcome === 'failed' ? sanitizeSafeDeliveryError(boundedError) : null;
       const deliverySpaceEvent = msgMeta?.space_kind === 'team'
         ? {
             type: 'delivery',
@@ -4367,6 +4384,7 @@ export class JunctionStore {
             deliveryId,
             recipient: row.recipient_handle,
             state: outcome,
+            ...(safeError ? { error: safeError } : {}),
             ...(evidence?.wakeDisposition ? { wakeDisposition: evidence.wakeDisposition } : {}),
             updatedAt: nowIso,
           }
