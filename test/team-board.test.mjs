@@ -548,13 +548,13 @@ describe('Standing Team Board on Junction (TASK-057 / IO TASK-1786.02 & .04)', (
       }
     })();
 
-    // 1. Outside DM that fails with raw error containing Unix/tilde/Windows paths + newlines
+    // 1. Outside DM that fails with raw error containing Unix/unlisted/tilde-user/Windows/UNC/backtick/space paths + newlines
     const failedOutside = store.sendMessage(lead, { recipients: ['err-peer'], text: 'Outside message that fails' });
     const [claimed1] = store.claimDeliveries({ routeKinds: ['push-io-codex'], owner: 'test', limit: 1 });
     assert.equal(claimed1.messageId, failedOutside.messageId);
     store.completeLease(claimed1.deliveryId, claimed1.leaseId, {
       outcome: 'failed',
-      error: "connect ENOENT ws+unix:/run/user/1000/io/production/notify.sock:/\nopen '/home/kevin/.local/state/junction/junction.db' and ~/.config/junction/config.json and C:\\Users\\kevin\\secret.txt (HTTP 503 via input/notify)",
+      error: "connect ENOENT ws+unix:/run/user/1000/io/production/notify.sock:/\nopen '/home/kevin/My Documents/secret.txt' and ~kevin/.config/junction/config.json and C:/data/secret.txt and \\\\server\\share\\secret.txt and `/media/kevin/usb/secret` and /nix/store/abc/bin and /home/kevin/dir(1)/a,b/file.txt and C:\\Program Files\\App\\secret.txt (HTTP 503 via input/notify on POST /api/session/123)",
       incrementAttempt: true,
     });
 
@@ -587,6 +587,27 @@ describe('Standing Team Board on Junction (TASK-057 / IO TASK-1786.02 & .04)', (
       incrementAttempt: true,
     });
 
+    // 5. Pull delivery in 'sent' state with transitional error that expires after 6h must overwrite error with expiry reason and emit SSE
+    const pullPeer = { vendor: 'antigravity', nativeId: '33333333-3333-4333-8333-333333333333', meta: { appDataDir: '/tmp/ag-test' } };
+    store.register(pullPeer, { handle: 'err-pull', description: 'Pull peer.' });
+    store.syncSpaceMembers('team-err', {
+      name: 'Err Team',
+      teamRunId: 'run-err',
+      members: [`antigravity:${lead.nativeId}`, `codex:${peer.nativeId}`, `antigravity:${pullPeer.nativeId}`],
+    });
+    const expiredTeam = store.sendMessage(lead, { space: 'team-err', recipients: ['err-pull'], text: 'Pull message that expires' });
+    const [claimed5] = store.claimDeliveries({ routeKinds: ['pull-antigravity'], owner: 'relay', limit: 1 });
+    assert.equal(claimed5.messageId, expiredTeam.messageId);
+    store.completeLease(claimed5.deliveryId, claimed5.leaseId, {
+      outcome: 'sent',
+      error: 'Sent via agentapi; waiting for Antigravity chat to read it',
+    });
+    assert.equal(store.expireStaleDeliveries(Date.now() + 7 * 3600 * 1000), 1);
+
+    // 6. Deprovisioning a team member fails its queued team delivery and emits SSE with error
+    const deprovTeam = store.sendMessage(lead, { space: 'team-err', recipients: ['err-pull'], text: 'Queued before deprovision' });
+    store.deprovisionSession({ handle: 'err-pull' });
+
     // Verify POST /api/messages/query
     const qRes = await fetch(`${baseUrl}/api/messages/query`, {
       method: 'POST',
@@ -601,12 +622,17 @@ describe('Standing Team Board on Junction (TASK-057 / IO TASK-1786.02 & .04)', (
     assert.equal(dFailed.state, 'failed');
     assert.equal(typeof dFailed.error, 'string');
     assert.ok(dFailed.error.includes('connect ENOENT ws+unix:<path>:/'));
-    assert.ok(dFailed.error.includes("open '<path>' and <path> and <path>"));
-    assert.ok(dFailed.error.includes('(HTTP 503 via input/notify)'));
+    assert.ok(dFailed.error.includes("open '<path>' and <path> and <path> and <path> and `<path>` and <path> and <path> and <path>"));
+    assert.ok(dFailed.error.includes('(HTTP 503 via input/notify on POST /api/session/123)'));
     assert.equal(dFailed.error.includes('/run/user/'), false);
     assert.equal(dFailed.error.includes('/home/kevin/'), false);
-    assert.equal(dFailed.error.includes('~/.config/'), false);
-    assert.equal(dFailed.error.includes('C:\\Users\\'), false);
+    assert.equal(dFailed.error.includes('My Documents'), false);
+    assert.equal(dFailed.error.includes('~kevin/'), false);
+    assert.equal(dFailed.error.includes('C:/data'), false);
+    assert.equal(dFailed.error.includes('\\\\server\\'), false);
+    assert.equal(dFailed.error.includes('/media/'), false);
+    assert.equal(dFailed.error.includes('/nix/'), false);
+    assert.equal(dFailed.error.includes('Program Files'), false);
     assert.equal(dFailed.error.includes('\n'), false);
 
     const dAcked = qBody.messages.find((m) => m.messageId === ackedOutside.messageId).deliveries[0];
@@ -625,10 +651,23 @@ describe('Standing Team Board on Junction (TASK-057 / IO TASK-1786.02 & .04)', (
     const dTeamFailed = spBody.messages.find((m) => m.messageId === failedTeam.messageId).deliveries[0];
     assert.equal(dTeamFailed.state, 'failed');
     assert.equal(dTeamFailed.error, 'IO gateway returned 404 for <path>');
+    const dTeamExpired = spBody.messages.find((m) => m.messageId === expiredTeam.messageId).deliveries[0];
+    assert.equal(dTeamExpired.state, 'failed');
+    assert.equal(dTeamExpired.error, 'Delivery expired after 6 hours without native confirmation');
+    const dTeamDeprov = spBody.messages.find((m) => m.messageId === deprovTeam.messageId).deliveries[0];
+    assert.equal(dTeamDeprov.state, 'failed');
+    assert.equal(dTeamDeprov.error, 'Recipient session deprovisioned');
 
-    // Verify SSE delivery event carries sanitized error on failure
+    // Verify SSE delivery events carry consistent error (string | null) on completeLease, expiry, and deprovision
     const deadline = Date.now() + 2000;
-    while (Date.now() < deadline && !sseEvents.some((e) => e.type === 'delivery' && e.messageId === failedTeam.messageId && e.state === 'failed')) {
+    while (
+      Date.now() < deadline
+      && !(
+        sseEvents.some((e) => e.type === 'delivery' && e.messageId === failedTeam.messageId && e.state === 'failed')
+        && sseEvents.some((e) => e.type === 'delivery' && e.messageId === expiredTeam.messageId && e.state === 'failed')
+        && sseEvents.some((e) => e.type === 'delivery' && e.messageId === deprovTeam.messageId && e.state === 'failed')
+      )
+    ) {
       await new Promise((r) => setTimeout(r, 25));
     }
     sseAbort.abort();
@@ -636,6 +675,16 @@ describe('Standing Team Board on Junction (TASK-057 / IO TASK-1786.02 & .04)', (
     const failedEv = sseEvents.find((e) => e.type === 'delivery' && e.messageId === failedTeam.messageId && e.state === 'failed');
     assert.ok(failedEv, 'Expected SSE delivery failed event');
     assert.equal(failedEv.error, 'IO gateway returned 404 for <path>');
+    const sentEv = sseEvents.find((e) => e.type === 'delivery' && e.messageId === expiredTeam.messageId && e.state === 'sent');
+    assert.ok(sentEv, 'Expected SSE delivery sent event');
+    assert.equal(Object.prototype.hasOwnProperty.call(sentEv, 'error'), true);
+    assert.equal(sentEv.error, null);
+    const expiredEv = sseEvents.find((e) => e.type === 'delivery' && e.messageId === expiredTeam.messageId && e.state === 'failed');
+    assert.ok(expiredEv, 'Expected SSE delivery expired event');
+    assert.equal(expiredEv.error, 'Delivery expired after 6 hours without native confirmation');
+    const deprovEv = sseEvents.find((e) => e.type === 'delivery' && e.messageId === deprovTeam.messageId && e.state === 'failed');
+    assert.ok(deprovEv, 'Expected SSE delivery deprovisioned event');
+    assert.equal(deprovEv.error, 'Recipient session deprovisioned');
   });
 
   it('closes server.close() cleanly without deadlocking while SSE /api/events clients are connected', async () => {

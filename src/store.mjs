@@ -79,14 +79,25 @@ function isDeliveryDeferred(d, parsedEvidence = null) {
   return false;
 }
 
-const SAFE_ERROR_UNIX_PATH_RE = /(?<![A-Za-z0-9_.-])(?:~\/|\/(?:home|Users|run|tmp|var|etc|srv|opt|mnt|proc|root|usr|private)\/)[^\s'",):;\]}>]+/g;
-const SAFE_ERROR_WIN_PATH_RE = /(?<![A-Za-z0-9_.-])[A-Za-z]:\\[^\s'",):;\]}>]+/g;
+const SAFE_ERROR_QUOTED_PATH_RE = /(['"`])(?:file:\/\/[^'"`\r\n]+|(?:~[A-Za-z0-9_.-]*\/|\/(?!api(?:\/|$)|v\d+(?:\/|$))[A-Za-z0-9_.-]+\/|[A-Za-z]:[\\/]|\\\\[A-Za-z0-9_.-]+\\)[^'"`\r\n]*)\1/gi;
+const SAFE_ERROR_FILE_URL_RE = /(?<![A-Za-z0-9_.-])file:\/\/[^\s'"`:;\]}>]+/gi;
+const SAFE_ERROR_WIN_PATH_RE = /(?<![A-Za-z0-9_.-])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9_.-]+\\)[^\s'"`:;\]}>]+(?: [A-Za-z0-9_.-]+[\\/][^\s'"`:;\]}>]+)*/g;
+const SAFE_ERROR_TILDE_PATH_RE = /(?<![A-Za-z0-9_.-])~[A-Za-z0-9_.-]*\/[^\s'"`:;\]}>]+(?: [A-Za-z0-9_.-]+\/[^\s'"`:;\]}>]+)*/g;
+const SAFE_ERROR_UNIX_PATH_RE = /(?<![A-Za-z0-9_./-])\/(?!api(?:\/|$)|v\d+(?:\/|$))[A-Za-z0-9_.-]+\/[^\s'"`:;\]}>]+(?: [A-Za-z0-9_.-]+\/[^\s'"`:;\]}>]+)*/g;
+
+function replaceWithPathPlaceholder(match) {
+  const trail = match.match(/[),;]+$/);
+  return trail ? `<path>${trail[0]}` : '<path>';
+}
 
 function sanitizeSafeDeliveryError(raw) {
   if (typeof raw !== 'string') return null;
   const cleaned = raw
-    .replace(SAFE_ERROR_UNIX_PATH_RE, '<path>')
-    .replace(SAFE_ERROR_WIN_PATH_RE, '<path>')
+    .replace(SAFE_ERROR_QUOTED_PATH_RE, '$1<path>$1')
+    .replace(SAFE_ERROR_FILE_URL_RE, replaceWithPathPlaceholder)
+    .replace(SAFE_ERROR_WIN_PATH_RE, replaceWithPathPlaceholder)
+    .replace(SAFE_ERROR_TILDE_PATH_RE, replaceWithPathPlaceholder)
+    .replace(SAFE_ERROR_UNIX_PATH_RE, replaceWithPathPlaceholder)
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return null;
@@ -1392,6 +1403,8 @@ export class JunctionStore {
 
       const sessions = [];
       let cancelledDeliveries = 0;
+      const cancelledTeamEvents = [];
+      const deprovisionErr = 'Recipient session deprovisioned';
       for (const row of matches) {
         this.db.prepare(`
           UPDATE sessions
@@ -1402,10 +1415,19 @@ export class JunctionStore {
           WHERE session_key = ?
         `).run(row.session_key);
         this.db.prepare('DELETE FROM space_members WHERE session_key = ?').run(row.session_key);
+        const affectedTeam = this.db.prepare(`
+          SELECT d.id AS delivery_id, d.message_id, d.recipient_handle, m.space, m.seq
+          FROM deliveries d
+          JOIN messages m ON m.id = d.message_id
+          JOIN spaces sp ON sp.id = m.space
+          WHERE d.recipient_session_key = ?
+            AND d.state IN ('queued', 'deferred', 'held', 'leased')
+            AND sp.kind = 'team'
+        `).all(row.session_key);
         const cancelled = this.db.prepare(`
           UPDATE deliveries
           SET state = 'failed',
-              error = 'Recipient session deprovisioned',
+              error = ?,
               lease_id = NULL,
               lease_owner = NULL,
               lease_expires_at = NULL,
@@ -1413,8 +1435,21 @@ export class JunctionStore {
               updated_at = ?
           WHERE recipient_session_key = ?
             AND state IN ('queued', 'deferred', 'held', 'leased')
-        `).run(now, row.session_key).changes;
+        `).run(deprovisionErr, now, row.session_key).changes;
         cancelledDeliveries += cancelled;
+        for (const ev of affectedTeam) {
+          cancelledTeamEvents.push({
+            type: 'delivery',
+            space: ev.space,
+            seq: ev.seq ?? null,
+            messageId: ev.message_id,
+            deliveryId: ev.delivery_id,
+            recipient: ev.recipient_handle,
+            state: 'failed',
+            error: deprovisionErr,
+            updatedAt: now,
+          });
+        }
         sessions.push({
           sessionKey: row.session_key,
           releasedHandle: row.handle,
@@ -1429,13 +1464,20 @@ export class JunctionStore {
         count: sessions.length,
         cancelledDeliveries,
         sessions,
+        cancelledTeamEvents,
       };
     });
 
+    if (result.cancelledTeamEvents?.length) {
+      for (const ev of result.cancelledTeamEvents) {
+        this.events.emit('space_event', ev);
+      }
+    }
     if (result.deprovisioned) {
       this.events.emit('change');
     }
-    return result;
+    const { cancelledTeamEvents: _ignoreEvents, ...publicResult } = result;
+    return publicResult;
   }
 
   register(caller, args = {}) {
@@ -4203,16 +4245,43 @@ export class JunctionStore {
   expireStaleDeliveries(nowMs = Date.now()) {
     const cutoffIso = new Date(nowMs - this.maxPullDeliveryAgeMs).toISOString();
     const nowIso = new Date(nowMs).toISOString();
-    return this.db.prepare(`
+    const expiryErr = 'Delivery expired after 6 hours without native confirmation';
+    const affectedTeam = this.db.prepare(`
+      SELECT d.id AS delivery_id, d.message_id, d.recipient_handle, m.space, m.seq
+      FROM deliveries d
+      JOIN messages m ON m.id = d.message_id
+      JOIN spaces sp ON sp.id = m.space
+      WHERE d.state IN ('queued', 'sent')
+        AND d.route_kind IN ('pull-antigravity', 'pull-claude-socket', 'pull-codex-app')
+        AND d.created_at <= ?
+        AND sp.kind = 'team'
+    `).all(cutoffIso);
+    const changes = this.db.prepare(`
       UPDATE deliveries
       SET state = 'failed',
-          error = COALESCE(error, 'Delivery expired after 6 hours without native confirmation'),
+          error = ?,
           lease_id = NULL, lease_owner = NULL, lease_expires_at = NULL, lease_prev_state = NULL,
           updated_at = ?
       WHERE state IN ('queued', 'sent')
         AND route_kind IN ('pull-antigravity', 'pull-claude-socket', 'pull-codex-app')
         AND created_at <= ?
-    `).run(nowIso, cutoffIso).changes;
+    `).run(expiryErr, nowIso, cutoffIso).changes;
+    if (changes > 0 && affectedTeam.length > 0) {
+      for (const ev of affectedTeam) {
+        this.events.emit('space_event', {
+          type: 'delivery',
+          space: ev.space,
+          seq: ev.seq ?? null,
+          messageId: ev.message_id,
+          deliveryId: ev.delivery_id,
+          recipient: ev.recipient_handle,
+          state: 'failed',
+          error: expiryErr,
+          updatedAt: nowIso,
+        });
+      }
+    }
+    return changes;
   }
 
   claimDeliveries({
@@ -4384,7 +4453,7 @@ export class JunctionStore {
             deliveryId,
             recipient: row.recipient_handle,
             state: outcome,
-            ...(safeError ? { error: safeError } : {}),
+            error: safeError,
             ...(evidence?.wakeDisposition ? { wakeDisposition: evidence.wakeDisposition } : {}),
             updatedAt: nowIso,
           }
